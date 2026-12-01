@@ -7625,6 +7625,21 @@ def create_app(data_root: str) -> FastAPI:
         manual.remove_tag_by_label(row['checksum'], label, polarity, spatial=spatial)
         return {'tags': _photo_tags(row['checksum'])}
 
+    @app.delete('/api/files/{file_id}/tags-by-label/all')
+    def api_remove_tag_all_rows(file_id: int, label: str, polarity: str = 'positive'):
+        """Remove EVERY row of (label, polarity) on this file — whole-image AND
+        region rows together. The Space grid's bulk-remove uses this: its meta
+        feed (list_tags_for_checksums) reports one label per photo whether the
+        tag is whole-image or region-located, so "remove monstera from these
+        photos" must clear both shapes or a region-tagged photo would silently
+        keep the tag. Frame-scoped rows stay untouched (they belong to one
+        video frame, and the meta feed never lists them)."""
+        row = _file_or_404(file_id)
+        checksum = row['checksum']
+        manual.remove_tag_by_label(checksum, label, polarity)
+        manual.remove_tag_by_label(checksum, label, polarity, spatial=True)
+        return {'tags': _photo_tags(checksum)}
+
     @app.patch('/api/files/{file_id}/tags/{tag_id}')
     def api_update_tag(file_id: int, tag_id: int, body: TagLabelBody):
         row = _file_or_404(file_id)
@@ -8482,19 +8497,22 @@ def create_app(data_root: str) -> FastAPI:
 
     @app.post('/api/files/meta')
     def api_files_meta(body: FileMetaBody):
-        """Lightweight per-file display metadata (name + set names) for a list of
-        file ids — the Space photo-grid overlay only carries ids and fetches
-        captions in one batch. Reuses the same batched accessors as _enrich_rows
-        (titles + sets keyed by checksum); no tags/people/categories/thumbnails.
-        `name` is the file's title if it has one, else its basename. Returns only
-        the ids that still resolve to a file (order not guaranteed — the client
-        keys by id)."""
+        """Lightweight per-file display metadata (name + set names + tag labels)
+        for a list of file ids — the Space photo-grid overlay only carries ids
+        and fetches captions in one batch. Reuses the same batched accessors as
+        _enrich_rows (titles + sets + positive tags keyed by checksum); no
+        people/categories/thumbnails. `tags` is the same card-chip label list
+        (whole-image + region positives, never frame-scoped) the grid's bulk
+        remove computes shared entities from. `name` is the file's title if it
+        has one, else its basename. Returns only the ids that still resolve to
+        a file (order not guaranteed — the client keys by id)."""
         if not body.ids:
             return []
         rows = db.get_files_by_ids(body.ids)
         checksums = [r['checksum'] for r in rows]
         title_map = manual.get_titles_for_checksums(checksums)
         sets_map = manual.get_sets_for_checksums(checksums)
+        tags_map = manual.list_tags_for_checksums(checksums)
         result = []
         for r in rows:
             checksum = r['checksum']
@@ -8503,6 +8521,7 @@ def create_app(data_root: str) -> FastAPI:
                 'name': title_map.get(checksum) or os.path.basename(r['path']),
                 'sets': [{'id': s['id'], 'name': s['name']}
                          for s in sets_map.get(checksum, [])],
+                'tags': tags_map.get(checksum, []),
             })
         return result
 

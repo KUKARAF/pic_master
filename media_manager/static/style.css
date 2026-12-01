@@ -2312,6 +2312,46 @@ a.stat-tile .sub { text-decoration: none; }
 .queue-grid-overlay.select-mode .queue-grid-footer { display: flex; }
 .queue-grid-hint { color: var(--text-muted); font-size: 0.82em; }
 .queue-grid-commit-btn:disabled { opacity: .5; cursor: default; }
+
+/* Bulk-remove bar (Space preview grid, Shift+Arrows selection): one 🗑 + name
+   button per tag/set shared by ALL picked photos. Hidden until a shared entity
+   exists; when shown, the overlay flips to the same column layout as
+   select-mode so the bar sits under the grid (reusing its panel/footer flex
+   rules via the shared selectors below). */
+.queue-grid-remove-bar {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 14px;
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: 1600px;
+}
+.queue-grid-remove-bar.has-items { display: flex; }
+.queue-grid-overlay.has-remove-bar { flex-direction: column; }
+.queue-grid-overlay.has-remove-bar .queue-grid-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+  align-self: stretch;
+  margin-inline: auto;
+}
+.queue-grid-overlay.has-remove-bar .queue-grid-remove-bar {
+  align-self: stretch;
+  margin-inline: auto;
+}
+.queue-grid-remove-label { color: var(--text-muted); font-size: 0.82em; }
+.queue-grid-remove-btn {
+  background: transparent;
+  border: 1px solid var(--danger);
+  color: var(--danger);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 0.85em;
+  cursor: pointer;
+}
+.queue-grid-remove-btn:hover { background: var(--danger); color: var(--accent-ink); }
 .queue-grid-cell.is-current::after {
   content: '●';
   position: absolute;

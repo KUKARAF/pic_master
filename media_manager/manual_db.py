@@ -1052,8 +1052,12 @@ class ManualDB(ThreadLocalDB):
         if row is None:
             return
         box_clause = 'x1 IS NOT NULL' if spatial else 'x1 IS NULL'
+        # Never frame-scoped rows: those belong to one video frame, not the
+        # file, and no by-label caller (swipe undo, grid bulk-remove) means
+        # them — every feed that shows a by-label chip excludes frame rows.
         cur.execute(
-            f'DELETE FROM file_tags WHERE checksum = ? AND tag_id = ? AND polarity = ? AND {box_clause}',
+            f'DELETE FROM file_tags WHERE checksum = ? AND tag_id = ? AND polarity = ? '
+            f'AND {box_clause} AND frame_index IS NULL',
             (checksum, row[0], polarity)
         )
         self.conn.commit()

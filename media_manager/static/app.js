@@ -2943,6 +2943,7 @@
             metaCache[row.id] = row;
             if (captionEls[row.id]) applyCaption(captionEls[row.id], row);
           });
+          updateRemoveBar();   // shared entities are only knowable once meta lands
         })
         .catch(function () { /* non-fatal: captions just stay empty */ });
     }
@@ -2956,6 +2957,7 @@
     const picked = new Set();     // queue indices chosen for the set
     const alreadyIn = new Set();  // queue indices already in the target set/category (greyed, unselectable)
     let rangeAnchor = null;       // anchor index for Shift range-select
+    let removeBusy = false;       // a bulk-remove request chain is in flight
 
     function goTo(id) {
       // Tells the beforeunload guard above this is in-queue browsing, not
@@ -2993,8 +2995,14 @@
       footer.appendChild(commitBtn);
       el.appendChild(footer);
 
+      // Bulk-remove bar (preview/Space mode): one 🗑 + entity-name button per
+      // tag/set that EVERY picked photo has in common. Rebuilt by updateRemoveBar.
+      const removeBar = document.createElement('div');
+      removeBar.className = 'queue-grid-remove-bar';
+      el.appendChild(removeBar);
+
       document.body.appendChild(el);
-      return { el: el, panel: panel, footer: footer, commitBtn: commitBtn };
+      return { el: el, panel: panel, footer: footer, commitBtn: commitBtn, removeBar: removeBar };
     }
 
     function render() {
@@ -3025,8 +3033,20 @@
         cell.appendChild(caption);
         captionEls[id] = caption;
         cell.addEventListener('click', function (e) {
-          if (!selectMode) { goTo(id); return; }
           cell.blur();   // don't let the clicked cell keep focus (see tabindex note above)
+          if (!selectMode) {
+            // Preview mode: plain click still opens the photo; Shift+click
+            // range-picks instead (mouse twin of Shift+Arrows), mirroring the
+            // select-mode click below.
+            if (e.shiftKey) {
+              if (rangeAnchor === null) rangeAnchor = i;
+              selectRange(rangeAnchor, i);
+              setSelected(i);
+            } else {
+              goTo(id);
+            }
+            return;
+          }
           setSelected(i);
           if (alreadyIn.has(i)) return;   // greyed out — already in the set
           if (e.shiftKey && rangeAnchor !== null) {
@@ -3042,6 +3062,7 @@
       setSelected(queue.cursor);
       refreshMarks();
       updateFooter();
+      updateRemoveBar();
       fillCaptions(queue.ids);   // async; fills captions when the batch returns
     }
 
@@ -3080,6 +3101,7 @@
       if (picked.has(i)) picked.delete(i); else picked.add(i);
       refreshMarks();
       updateFooter();
+      updateRemoveBar();
     }
 
     function selectRange(a, b) {
@@ -3089,6 +3111,7 @@
       }
       refreshMarks();
       updateFooter();
+      updateRemoveBar();
     }
 
     function refreshMarks() {
@@ -3105,6 +3128,138 @@
       overlay.commitBtn.textContent = 'Add ' + n + ' item' + (n === 1 ? '' : 's') +
         ' to ' + (target ? target.name : '');
       overlay.commitBtn.disabled = n === 0;
+    }
+
+    /* ---- Bulk-remove of shared entities (preview/Space mode) ----
+       Shift+Arrows (or Shift+Enter) picks photos exactly like the add-to-set
+       select mode, but without a fixed target: the bottom bar offers one 🗑
+       button per entity (tag label or set) that ALL picked photos share —
+       removing an entity only some of them have could silently no-op on the
+       rest of the selection, so only the intersection is offered. Entities
+       come from the same /api/files/meta batch as the captions (tags =
+       positive whole-image + region labels, sets = memberships). */
+    function pickedFileIds() {
+      const queue = window.__photoQueue;
+      if (!queue) return [];
+      return Array.from(new Set(
+        Array.from(picked).sort(function (a, b) { return a - b; })
+          .map(function (i) { return queue.ids[i]; })
+      ));
+    }
+
+    function sharedEntities(ids) {
+      const metas = ids.map(function (id) { return metaCache[id]; });
+      if (!ids.length || metas.some(function (m) { return !m; })) return [];
+      const out = [];
+      const tagSets = metas.map(function (m) { return new Set(m.tags || []); });
+      (metas[0].tags || []).forEach(function (label) {
+        if (tagSets.every(function (s) { return s.has(label); })) {
+          out.push({ kind: 'tag', key: label, name: label });
+        }
+      });
+      const setMaps = metas.map(function (m) {
+        const map = {};
+        (m.sets || []).forEach(function (s) { map[s.id] = s.name; });
+        return map;
+      });
+      (metas[0].sets || []).forEach(function (s) {
+        if (setMaps.every(function (map) { return s.id in map; })) {
+          out.push({ kind: 'set', key: s.id, name: s.name });
+        }
+      });
+      return out;
+    }
+
+    function setRemoveBarVisible(visible) {
+      overlay.removeBar.classList.toggle('has-items', visible);
+      // Column layout (like select-mode) so the bar sits UNDER the grid
+      // instead of beside it in the overlay's default row flex.
+      overlay.el.classList.toggle('has-remove-bar', visible);
+    }
+
+    function updateRemoveBar() {
+      if (!overlay || !overlay.removeBar) return;
+      const bar = overlay.removeBar;
+      bar.innerHTML = '';
+      if (selectMode || removeBusy) { setRemoveBarVisible(false); return; }
+      const ids = pickedFileIds();
+      const entities = sharedEntities(ids);
+      if (!entities.length) {
+        // Picks exist but nothing in common (or meta still loading) — say so,
+        // otherwise an empty bar reads as a broken feature.
+        if (ids.length) {
+          const none = document.createElement('span');
+          none.className = 'queue-grid-remove-label';
+          none.textContent = ids.length + ' selected — no tag or set shared by all of them';
+          bar.appendChild(none);
+          setRemoveBarVisible(true);
+        } else {
+          setRemoveBarVisible(false);
+        }
+        return;
+      }
+      const label = document.createElement('span');
+      label.className = 'queue-grid-remove-label';
+      label.textContent = 'Remove from ' + ids.length + ' selected:';
+      bar.appendChild(label);
+      entities.forEach(function (ent) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'queue-grid-remove-btn';
+        btn.title = 'Remove ' + (ent.kind === 'tag' ? 'tag' : 'set membership') +
+          ' "' + ent.name + '" from all ' + ids.length + ' selected photos';
+        btn.textContent = '🗑 ' + ent.name;
+        btn.addEventListener('click', function () { removeSharedEntity(ent, ids); });
+        bar.appendChild(btn);
+      });
+      setRemoveBarVisible(true);
+    }
+
+    function removeSharedEntity(ent, ids) {
+      if (removeBusy || !ids.length) return;
+      removeBusy = true;
+      updateRemoveBar();
+      const removeOne = ent.kind === 'tag'
+        ? function (id) {
+            // /all clears whole-image AND region rows of the label — the meta
+            // feed reports one chip either way (see api_remove_tag_all_rows).
+            return fetch('/api/files/' + id + '/tags-by-label/all?label=' + encodeURIComponent(ent.key),
+              { method: 'DELETE' });
+          }
+        : function (id) {
+            return fetch('/api/files/' + id + '/sets/' + ent.key, { method: 'DELETE' });
+          };
+      // Sequential, not Promise.all — one shared SQLite connection per db,
+      // parallel writes corrupt cursor state (same as commitSelection).
+      let done = 0, firstErr = null;
+      ids.reduce(function (chain, id) {
+        return chain.then(function () {
+          return removeOne(id).then(function (r) {
+            if (!r.ok) throw new Error('Request failed: ' + r.status);
+            done++;
+            delete metaCache[id];   // membership changed — refetch on next render
+          }).catch(function (err) { if (!firstErr) firstErr = err; });
+        });
+      }, Promise.resolve()).then(function () {
+        removeBusy = false;
+        picked.clear();
+        rangeAnchor = null;
+        const what = (ent.kind === 'tag' ? 'tag "' : 'set "') + ent.name + '"';
+        if (firstErr) {
+          showToast('Removed ' + what + ' from ' + done + ' of ' + ids.length +
+            ' — failed: ' + firstErr.message, 'error');
+        } else {
+          showToast('Removed ' + what + ' from ' + done +
+            ' item' + (done === 1 ? '' : 's') + '.');
+        }
+        // The displayed photo's own sidebar chips are stale if it was part of
+        // the removal — reload it (same refresh contract as its × buttons).
+        if (window.MEDIA_FILE_ID != null && ids.indexOf(window.MEDIA_FILE_ID) !== -1) {
+          window.location.reload();
+          return;
+        }
+        render();   // re-fetch captions/meta and rebuild marks + bar
+      });
     }
 
     function commitSelection() {
@@ -3156,6 +3311,7 @@
       picked.clear();
       alreadyIn.clear();
       rangeAnchor = null;
+      removeBusy = false;
       if (!overlay) overlay = buildOverlay();
       overlay.el.classList.toggle('select-mode', selectMode);
       render();
@@ -3189,6 +3345,10 @@
       }
       photoGridOpen = false;
       selectMode = false;
+      // Preview-mode picks are ephemeral — closing the grid discards them so a
+      // reopen starts clean (select mode already clears in openGrid).
+      picked.clear();
+      rangeAnchor = null;
     }
 
     // Opened by the sidebar's "Add queue to set" button after a set is picked.
@@ -3214,6 +3374,7 @@
         return;
       }
       if (!photoGridOpen) return;
+      if (isTypingTarget(document.activeElement)) return;
       if (e.key === 'Escape') { e.preventDefault(); closeGrid(); return; }
 
       if (selectMode) {
@@ -3226,11 +3387,28 @@
         return;
       }
 
-      if (e.key === 'Enter') { e.preventDefault(); goTo(window.__photoQueue.ids[selectedIndex]); return; }
-      if (e.key === 'ArrowLeft') { e.preventDefault(); moveSelection(-1); return; }
-      if (e.key === 'ArrowRight') { e.preventDefault(); moveSelection(1); return; }
-      if (e.key === 'ArrowUp') { e.preventDefault(); moveSelection(-currentColumns()); return; }
-      if (e.key === 'ArrowDown') { e.preventDefault(); moveSelection(currentColumns()); return; }
+      // Preview mode: Enter opens the highlighted photo; Shift+Enter picks it
+      // instead (so a plain Enter never accidentally toggles a selection).
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (e.shiftKey) { togglePick(selectedIndex); rangeAnchor = selectedIndex; }
+        else goTo(window.__photoQueue.ids[selectedIndex]);
+        return;
+      }
+      // Delete/Backspace removes the first shared entity — keyboard twin of the
+      // first 🗑 button in the bottom bar.
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        const ids = pickedFileIds();
+        const ents = sharedEntities(ids);
+        if (ents.length) removeSharedEntity(ents[0], ids);
+        return;
+      }
+      // Shift+Arrows range-pick exactly like select mode; plain arrows just move.
+      if (e.key === 'ArrowLeft') { e.preventDefault(); moveAndMaybeRange(-1, e.shiftKey); return; }
+      if (e.key === 'ArrowRight') { e.preventDefault(); moveAndMaybeRange(1, e.shiftKey); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); moveAndMaybeRange(-currentColumns(), e.shiftKey); return; }
+      if (e.key === 'ArrowDown') { e.preventDefault(); moveAndMaybeRange(currentColumns(), e.shiftKey); return; }
     });
   })();
 
