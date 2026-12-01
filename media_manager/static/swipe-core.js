@@ -49,9 +49,10 @@ function _showFullview(src, bbox) {
   const overlay = _getFullviewOverlay();
   overlay.querySelector('img').src = src;
   const highlight = overlay.querySelector('.swipe-fullview-highlight');
-  // bbox is [x1,y1,x2,y2] normalized 0..1 (see _next_tag_suggestions_by_model's
-  // YOLO path, the only current source of a per-card bbox) — absent for
-  // every other suggestion stream, which just shows the plain photo as before.
+  // bbox is [x1,y1,x2,y2] normalized 0..1 — from the YOLO stream's live
+  // detections (_next_tag_suggestions_by_model) or a stored region/detection
+  // box attached to embedding-ranked tag cards (_attach_tag_bbox). Absent for
+  // other suggestion streams, which just show the plain photo as before.
   if (Array.isArray(bbox) && bbox.length === 4) {
     const [x1, y1, x2, y2] = bbox;
     highlight.style.left = (x1 * 100) + '%';

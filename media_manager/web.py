@@ -7840,12 +7840,53 @@ def create_app(data_root: str) -> FastAPI:
                 break
         return out
 
+    def _attach_tag_bbox(cards, label):
+        """Give embedding-ranked tag cards (centroid / SigLIP / DINOv2 classifier) a
+        highlight bbox when the library already knows where the object is. The
+        embedding models score whole images and cannot localize on their own, but
+        YOLO-World's object index often has a stored detection for this exact class
+        (media.db detections, original-pixel xyxy). Candidates never carry a manual
+        region row for this label (any tag row excludes them via the decided set),
+        so that detection is the one available box source. Converted to normalized
+        0..1 xyxy — the swipe card contract, same as the YOLO stream's live
+        detections — so confirm/reject persists a real spatial tag via /tags/region
+        instead of a whole-image row. No detection for the class, or unknown image
+        dims -> no bbox, and the client falls back to a whole-image tag. Cards that
+        already carry a bbox are left untouched."""
+        if not cards:
+            return cards
+        rows = {r['id']: r for r in db.get_files_by_ids([c['file_id'] for c in cards])}
+        for card in cards:
+            if card.get('bbox'):
+                continue
+            row = rows.get(card['file_id'])
+            if row is None:
+                continue
+            cols = row.keys()
+            w = row['width'] if 'width' in cols else None
+            h = row['height'] if 'height' in cols else None
+            if not w or not h:
+                continue
+            boxes = db.get_detection_bboxes(card['file_id'])
+            det = boxes.get(label)
+            if det is None:  # tag labels are free text; detections may differ in case
+                det = next((b for cls, b in boxes.items() if cls.casefold() == label.casefold()), None)
+            if det:
+                card['bbox'] = [round(float(det[0] / w), 4), round(float(det[1] / h), 4),
+                                round(float(det[2] / w), 4), round(float(det[3] / h), 4)]
+        return cards
+
     def _next_tag_suggestions(label, count, exclude_ids, bias_file_id=None, bias=None, model=TAG_DEFAULT_SPACE):
-        """Rank not-yet-decided files against the centroid of files already
-        positively tagged `label`, in embedding space `model` ('siglip' default | 'dino').
-        No absolute threshold is applied: the best remaining candidates are returned (no
-        highlight bbox). Members/candidates without an
-        embedding in that space are simply absent (the response never mixes spaces). Returns up to `count` dicts, best score first:
+        """Rank not-yet-decided files against the Rocchio-adjusted centroid of files
+        already positively tagged `label`, pulled AWAY from the mean direction of files
+        explicitly rejected for this label (whole-image negative rows), in embedding
+        space `model` ('siglip' default | 'dino') — same relevance feedback the set and
+        category streams use, so marking a basil photo 'not monstera' steers look-alike
+        basil photos down instead of leaving them at the top.
+        No absolute threshold is applied: the best remaining candidates are returned
+        (with a highlight bbox when one is already stored — see _attach_tag_bbox).
+        Members/candidates without an embedding in that space are simply absent
+        (the response never mixes spaces). Returns up to `count` dicts, best score first:
         [{'ref': str, 'file_id': int, 'label': str, 'score': float}, ...].
 
         A file is excluded if it already has a tag row (either polarity) for this
@@ -7863,7 +7904,14 @@ def create_app(data_root: str) -> FastAPI:
         member_checksums = manual.get_files_by_tag(label, limit=1000)
         member_ids = [r['id'] for r in db.get_files_by_checksums(member_checksums)]
         member_embeddings = _tag_space_member_embeddings(model, member_ids)
-        centroid = mean_normalized_centroid([e for _fid, e in member_embeddings])
+        # Whole-image negatives only: a region hard-negative says 'not X in THIS box',
+        # which doesn't make the photo a non-example of the tag as a whole.
+        rejected_checksums = [cs for cs, pol in manual.get_whole_image_tag_polarities(label).items()
+                              if pol == 'negative']
+        rejected_ids = [r['id'] for r in db.get_files_by_checksums(rejected_checksums)]
+        rejected_embeddings = _tag_space_member_embeddings(model, rejected_ids)
+        centroid = adjusted_centroid([e for _fid, e in member_embeddings],
+                                     [e for _fid, e in rejected_embeddings])
         if centroid is None:
             return []
 
@@ -7878,10 +7926,10 @@ def create_app(data_root: str) -> FastAPI:
                 ids_, _cs, matrix = getattr(db, f'get_{model}_embeddings_matrix')()
                 pos = {int(f): i for i, f in enumerate(ids_)}
                 pool.sort(key=lambda it: it[1] + sign * float(matrix[pos[it[0]]].dot(bias_vec)), reverse=True)
-        return _attach_file_meta([
+        return _attach_tag_bbox(_attach_file_meta([
             {'ref': str(fid), 'file_id': fid, 'label': label, 'score': round(score, 3)}
             for fid, score in pool[:count]
-        ])
+        ]), label)
 
     @app.post('/api/tags/{label}/suggestions/next')
     def api_next_tag_suggestions(label: str, body: SwipeExcludeBody, count: int = 10,
@@ -8328,10 +8376,10 @@ def create_app(data_root: str) -> FastAPI:
             raise HTTPException(status_code=409, detail=f'Needs retrain: {exc}')
         if clf_scores is None or matrix.shape[0] == 0:
             return []
-        return _attach_file_meta([
+        return _attach_tag_bbox(_attach_file_meta([
             {'ref': str(fid), 'file_id': fid, 'label': label, 'score': round(score, 3)}
             for fid, score in _tag_space_pick(file_ids, checksums, clf_scores, decided, exclude_ids, count)
-        ])
+        ]), label)
 
     @app.post('/api/tags/{label}/suggestions/next-by-model')
     def api_next_tag_suggestions_by_model(label: str, body: SwipeExcludeBody, model: str = TAG_DEFAULT_SPACE, count: int = 10):
