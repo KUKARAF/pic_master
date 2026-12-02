@@ -2186,6 +2186,20 @@ class ManualDB(ThreadLocalDB):
         ''', (name, name))
         return cur.fetchone()
 
+    def count_identity(self, name):
+        """Return the number of non-rejected faces tagged with this exact
+        identity name. Used by the rename endpoint to detect exact-match
+        collisions (renaming "Alice" onto "Bob" when "Bob" already exists)."""
+        if not name:
+            return 0
+        cur = self.conn.cursor()
+        cur.execute(
+            'SELECT COUNT(*) FROM faces WHERE identity = ? AND rejected = 0',
+            (name,)
+        )
+        row = cur.fetchone()
+        return row[0] if row else 0
+
     def merge_sets(self, source_id, dest_id):
         """Folds source_id into dest_id: every member photo, exclusion, and
         linked identity moves over (skipped, not errored, wherever dest_id
@@ -3460,8 +3474,8 @@ class ManualDB(ThreadLocalDB):
         cur.execute('UPDATE face_identity_negatives SET identity = ? WHERE identity = ?', (new_name, old_name))
         cur.execute('UPDATE person_cleanup_anchors SET identity = ? WHERE identity = ?', (new_name, old_name))
         cur.execute('UPDATE person_cleanup_batches SET identity = ? WHERE identity = ?', (new_name, old_name))
-        cur.execute('UPDATE identity_photo_assignments SET identity = ? WHERE identity = ?', (new_name, old_name))
-        cur.execute('UPDATE identity_set_assignments SET identity = ? WHERE identity = ?', (new_name, old_name))
+        cur.execute('UPDATE OR IGNORE identity_photo_assignments SET identity = ? WHERE identity = ?', (new_name, old_name))
+        cur.execute('UPDATE OR IGNORE identity_set_assignments SET identity = ? WHERE identity = ?', (new_name, old_name))
         cur.execute('UPDATE OR IGNORE identity_set_exclusions SET identity = ? WHERE identity = ?', (new_name, old_name))
         cur.execute('UPDATE identity_aliases SET identity = ? WHERE identity = ?', (new_name, old_name))
         self.conn.commit()

@@ -11064,6 +11064,16 @@ def create_app(data_root: str) -> FastAPI:
                 # spelling instead would leave two distinct identities
                 # differing only by case rather than actually combining them.
                 new_name = variant['identity']
+            elif manual.count_identity(new_name) > 0:
+                # Exact-match collision — renaming onto an already-existing
+                # identity (e.g. "Alice" → "Bob" where "Bob" exists). Same
+                # 409 popup as the case-variant path so the client shows a
+                # merge-conflict prompt.
+                if not body.confirm_merge:
+                    return JSONResponse(status_code=409, content={
+                        'conflict': 'identity',
+                        'existing_identity': {'name': new_name, 'count': manual.count_identity(new_name)},
+                    })
         manual.rename_identity(name, new_name)
         # Stored suggestions carry the identity by name, so a rename has to reach into
         # them too — rewriting those rows beats a full recompute that would produce the
