@@ -94,7 +94,7 @@
   <div class="swipe-page" id="location-swipe-page" style="flex:1;min-width:300px;">
     <div class="swipe-stack-wrap" id="location-swipe-stack"></div>
     <div class="swipe-hint">
-      Swipe up to confirm, down to reject, left if not sure (or use ↑ / ↓ / ←) ·
+      Swipe up to confirm (places the whole set when available), down to reject, left if not sure (or use ↑ / ↓ / ←) ·
       <strong>S</strong> places the top card's whole set here ·
       <strong>→</strong> full photo · <strong>Ctrl/⌘+Z</strong> undo
     </div>
@@ -474,7 +474,7 @@
      than through onConfirm because it is a different write (it links the sets
      AND assigns this photo), so the stack is only told to move on afterwards —
      see adoptedRefs for how the follow-up confirm is kept from double-posting. */
-  function adoptSetOfCard(card) {
+  function adoptSetOfCard(card, skipDecide) {
     if (!setNames(card).length) {
       // Never silently swallow the keypress: with no set there is nothing to
       // adopt, and the fix (↑ to add just this photo) is worth spelling out.
@@ -505,7 +505,7 @@
         // already assigned the photo as part of adopt-set.
         adoptedRefs[card.ref] = true;
         if (stackHandle) {
-          stackHandle.decide('confirm');
+          if (!skipDecide) stackHandle.decide('confirm');
           // The rest of that set is settled server-side now, but any of its photos
           // already in the buffer would still be dealt — asking again about a shoot
           // that was just placed. Drop them; the next refill excludes them anyway.
@@ -529,9 +529,13 @@
       },
       renderCard: function(card) {
         const name = card.title || card.filename || ('photo #' + card.id);
+        const names = setNames(card);
+        const question = names.length
+          ? 'Place <strong>' + escapeHtml(names.join(', ')) + '</strong> (the whole shoot) at ' + escapeHtml(locationName) + '?'
+          : 'Add <strong>' + escapeHtml(name) + '</strong> to this location?';
         return {
           imageUrl: '/thumb/' + card.id,
-          questionHtml: 'Add <strong>' + escapeHtml(name) + '</strong> to this location?',
+          questionHtml: question,
           scoreText: (typeof card.score === 'number' ? 'Similarity: ' + card.score.toFixed(3) : '') + whyBadge(card.why),
           metaHtml: swipeCardMeta(card),
           originalUrl: '/photo/' + card.id,
@@ -540,6 +544,15 @@
       onTopCardChange: updateAdoptHint,
       onConfirm: function(card) {
         if (adoptedRefs[card.ref]) return null; // adopt-set already assigned it
+        if (setNames(card).length) {
+          // This photo is in a set — place the whole shoot here instead of
+          // just this one photo. The original decide() already shifted the
+          // card and flew it out; adoptSetOfCard does the API call and drops
+          // sibling set photos from the buffer (skipDecide because decide
+          // already advanced the stack).
+          adoptSetOfCard(card, true);
+          return null;
+        }
         return {
           url: '/api/files/' + card.id + '/locations',
           method: 'POST',
