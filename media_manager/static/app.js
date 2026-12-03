@@ -689,27 +689,18 @@
   loadWarnings();
 
   /* ------------------------------------------------------------------ */
-  /* Media worker status — nav badge + "outsourced" toasts.              */
-  /* Polls /api/worker/status every 5s. `since` tracks the max recent    */
-  /* task id we've toasted so we only toast NEW dispatches; the first    */
-  /* successful load seeds `since` from the backlog WITHOUT toasting.    */
-  /* A failed fetch (older backend / transient) just skips the cycle.    */
+  /* Media worker status — nav 🔧 badge (online/offline dot + tooltip).  */
+  /* Polls /api/worker/status every 30s, only while the tab is visible:  */
+  /* polling stops when the tab is hidden and resumes with an immediate  */
+  /* poll when it becomes visible again. A failed fetch (older backend / */
+  /* transient) just skips the cycle.                                    */
   /* ------------------------------------------------------------------ */
   (function initWorkerStatus() {
     var badge = document.getElementById('worker-badge');
     if (!badge) return;
     var label = badge.querySelector('.worker-label');
-    var since = 0;      // max recent id we've accounted for
-    var seeded = false; // set on the first successful poll
-    var OP_LABELS = {
-      detect_faces: 'face match',
-      embed_bbox: 'face embed',
-      embed_both: 'image embed',
-      embed_masked: 'masked embed',
-      embed_siglip_text: 'text embed',
-      detect_objects: 'object detect',
-      normalize_faces: 'face rotation fix',
-    };
+    var POLL_MS = 30000;
+    var timer = null;
 
     function setBadge(cls, text, title) {
       badge.className = 'worker-badge ' + cls;
@@ -734,40 +725,16 @@
       }
     }
 
-    function handleRecent(recent) {
-      // Seed on the FIRST successful poll — even when the buffer is empty — so
-      // the first real dispatch after page load toasts instead of being
-      // swallowed as backlog.
-      if (!seeded) {
-        (recent || []).forEach(function (t) { if (t.id > since) since = t.id; });
-        seeded = true;
-        return;
-      }
-      if (!recent || !recent.length) return;
-      var fresh = recent.filter(function (t) { return t.id > since; });
-      recent.forEach(function (t) { if (t.id > since) since = t.id; });
-      if (!fresh.length) return;
-      if (fresh.length > 3) {
-        window.showToast('Outsourced ' + fresh.length + ' tasks to worker', 'info');
-      } else {
-        fresh.forEach(function (t) {
-          var op = OP_LABELS[t.op] || t.op;
-          window.showToast('Outsourced ' + op + ' → ' + t.name, 'info');
-        });
-      }
-    }
-
     var lastPollErr = null;
     function poll() {
-      var url = '/api/worker/status' + (seeded ? '?since=' + since : '');
-      fetch(url)
+      fetch('/api/worker/status')
         .then(function (r) { if (!r.ok) throw new Error('status ' + r.status); return r.json(); })
-        .then(function (data) { lastPollErr = null; render(data); handleRecent(data.recent); })
+        .then(function (data) { lastPollErr = null; render(data); })
         .catch(function (e) {
           // 404 = older backend without the endpoint (expected, stay quiet). Any
           // other error (e.g. a 500 from the backend raising on a corrupt
           // worker.json) is real — surface it once per distinct message rather
-          // than swallowing it, but don't spam the console every 5s.
+          // than swallowing it, but don't spam the console every poll.
           var msg = e && e.message ? e.message : String(e);
           if (msg.indexOf('404') === -1 && msg !== lastPollErr) {
             lastPollErr = msg;
@@ -776,8 +743,22 @@
         });
     }
 
-    poll();
-    setInterval(poll, 5000);
+    function startPolling() {
+      if (timer !== null) return;
+      poll();                                   // immediate refresh on (re)start
+      timer = setInterval(poll, POLL_MS);
+    }
+
+    function stopPolling() {
+      if (timer === null) return;
+      clearInterval(timer);
+      timer = null;
+    }
+
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) stopPolling(); else startPolling();
+    });
+    if (!document.hidden) startPolling();
   })();
 
   /* Shared "pick or create a set" flow — keyboard-first, same shape everywhere it's

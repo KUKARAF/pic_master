@@ -12,6 +12,7 @@ import hashlib
 import html
 import io
 import json
+import logging
 import math
 import os
 import random
@@ -1252,6 +1253,34 @@ def _start_malloc_trimmer(interval=60.0):
 
     threading.Thread(target=_loop, daemon=True, name='malloc-trim').start()
 
+
+
+class WorkerStatusAccessFilter(logging.Filter):
+    """Drop successful (HTTP 200) /api/worker/status lines from uvicorn's access log.
+
+    Every open tab polls that endpoint, so it would otherwise flood the log. Non-200
+    responses are kept. If the record's args are not uvicorn's usual
+    (client, method, full_path, http_version, status) tuple, the record is kept."""
+
+    PATH = '/api/worker/status'
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if not isinstance(args, tuple) or len(args) < 5:
+            return True
+        full_path, status = args[2], args[4]
+        if not isinstance(full_path, str):
+            return True
+        if full_path.split('?', 1)[0] == self.PATH and status == 200:
+            return False
+        return True
+
+
+def _install_worker_status_access_filter() -> None:
+    """Attach WorkerStatusAccessFilter to 'uvicorn.access' once (idempotent)."""
+    logger = logging.getLogger('uvicorn.access')
+    if not any(isinstance(f, WorkerStatusAccessFilter) for f in logger.filters):
+        logger.addFilter(WorkerStatusAccessFilter())
 
 
 def create_app(data_root: str) -> FastAPI:
@@ -13402,16 +13431,17 @@ def create_app(data_root: str) -> FastAPI:
         return {'ok': True}
 
     @app.get('/api/worker/status')
-    def worker_status(since: int = 0):
+    def worker_status():
+        # Polled by every open tab (app.js initWorkerStatus). is_available() is
+        # TTL-cached in worker_client (_AVAIL_TTL), so this is not a network probe per call.
         client = _worker_client
         if client is None:
-            return {'enabled': False, 'connected': False, 'address': None, 'recent': []}
+            return {'enabled': False, 'connected': False, 'address': None}
         cfg = worker_config.load(data_root)
         return {
             'enabled': bool(cfg.get('enabled') and cfg.get('address')),
             'connected': client.is_available(),
             'address': cfg.get('address'),
-            'recent': client.recent(since_id=since),
         }
 
     # ------------------------------------------------------------------
@@ -13654,6 +13684,12 @@ def create_app(data_root: str) -> FastAPI:
                                 and before.get('message') else 'this item cannot be cancelled')
         after = next((i for i in bulk_queue.snapshot()['items'] if i['id'] == item_id), before)
         return {'ok': True, 'item': _bulk_item_json(after)}
+
+    # Installed at app startup, not in create_app: uvicorn configures its logging when it
+    # starts serving, so installing here keeps the filter on the final uvicorn.access logger.
+    @app.on_event('startup')
+    def _install_access_log_filter():
+        _install_worker_status_access_filter()
 
     @app.on_event('shutdown')
     def _close_databases():

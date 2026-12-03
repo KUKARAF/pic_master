@@ -121,8 +121,6 @@ class WorkerClient:
         self._cfg_expiry = 0.0
 
         # Activity ring buffer for the web status endpoint. Monotonic id counter.
-        self._activity = collections.deque(maxlen=100)
-        self._activity_counter = 0
 
     # -- HTTP session -------------------------------------------------------
 
@@ -425,20 +423,9 @@ class WorkerClient:
 
     def record(self, op: str, name: str) -> None:
         """Record an outsourced dispatch and emit the REQUIRED 'outsourced' log line."""
-        self._activity_counter += 1
-        self._activity.append({
-            "id": self._activity_counter,
-            "op": op,
-            "name": name,
-            "ts": time.time(),
-        })
         addr = self.address()
         addr8 = addr[:8] if addr else "?"
         print(f"[worker] outsourced {op} ({name}) -> {addr8}", flush=True)
-
-    def recent(self, since_id: int = 0) -> list:
-        """Return activity entries with id > since_id (for the web status endpoint)."""
-        return [e for e in self._activity if e["id"] > since_id]
 
     def address(self):
         """Return the configured worker address string, or None."""
