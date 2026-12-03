@@ -2919,6 +2919,13 @@ def create_app(data_root: str) -> FastAPI:
                 # favorite/title badges included).
                 results = _enrich_rows([(fid, path, False, cs)
                                         for fid, path, cs in deduped])
+            # 'Group sets' on the match grid (display only): the whole capped match list is
+            # grouped (no paging here). None = nothing to group.
+            grouped_results = None
+            if results:
+                collapsed = _collapse_grid_cards(results)
+                if any(c.get('kind') == 'set' for c in collapsed):
+                    grouped_results = collapsed
             return templates.TemplateResponse(request, 'files.html', {
                 'folder': subpath.strip('/'),
                 'subfolders': [],
@@ -2930,6 +2937,7 @@ def create_app(data_root: str) -> FastAPI:
                 'all_categories': _all_categories_for_nav(),
                 'search_query': search_query,
                 'search_results': results,
+                'grouped_search_results': grouped_results,
                 'search_error': search_error,
                 'search_truncated': truncated,
             })
@@ -3573,12 +3581,12 @@ def create_app(data_root: str) -> FastAPI:
                 files = _enrich_rows(rows, distances=_distance_map(file_rows, sort, lat, lon))
             queue_label = 'Near here'
 
-        # Tag grid 'Group sets' (display only): the grid is not paginated (the tag fetch is
-        # capped at 200 above), so the whole ordered result list is grouped. The template
-        # renders BOTH variants and the checkbox flips between them client-side; None =
-        # nothing to group (the checkbox is then hidden).
+        # Results 'Group sets' (display only), every search mode: the grid is not paginated
+        # (tag fetch capped at 200 above, chip/category/distance/q results are full lists),
+        # so the whole ordered result list is grouped. The template renders BOTH variants and
+        # the checkbox flips between them client-side; None = nothing to group.
         grouped_files = None
-        if tag and not f and files:
+        if files:
             collapsed = _collapse_grid_cards(files)
             if any(c.get('kind') == 'set' for c in collapsed):
                 grouped_files = collapsed
@@ -4356,11 +4364,19 @@ def create_app(data_root: str) -> FastAPI:
         except Exception as exc:  # hook-allow: broad -- report any search failure to the UI
             message = html.escape(f'Similarity search error: {exc}')
 
+        # 'Group sets' (display only): the 20 results are one full ranked list, grouped whole.
+        grouped_files = None
+        if files:
+            collapsed = _collapse_grid_cards(files)
+            if any(c.get('kind') == 'set' for c in collapsed):
+                grouped_files = collapsed
+
         return templates.TemplateResponse(request, 'similar.html', {
             'source_file': dict(row),
             'source_filename': filename,
             'source_id': file_id,
             'files': files,
+            'grouped_files': grouped_files,
             'message': message,
             'no_embedding': no_embedding,
             'model': model,
@@ -6359,8 +6375,17 @@ def create_app(data_root: str) -> FastAPI:
                 no_embedding, message = bool(d.get('no_embedding')), d.get('message', '')
             except HTTPException as exc:
                 message = str(exc.detail)
+        # 'Group sets' (display only), PER PAGE: _text_search returns one page of ranked
+        # results (no full ordered list without re-ranking the whole pool), so a set whose
+        # photos straddle two pages shows as a set card on each page with its partial count.
+        grouped_files = None
+        if files:
+            collapsed = _collapse_grid_cards(files)
+            if any(c.get('kind') == 'set' for c in collapsed):
+                grouped_files = collapsed
         return templates.TemplateResponse(request, 'semantic.html', {
-            'q': q, 'model': model, 'page': page, 'files': files, 'message': message,
+            'q': q, 'model': model, 'page': page, 'files': files, 'grouped_files': grouped_files,
+            'message': message,
             'no_embedding': no_embedding, 'has_more': has_more,
             'models': [(k, v[0]) for k, v in TEXT_MODELS.items()],
             'all_categories': _all_categories_for_nav(),

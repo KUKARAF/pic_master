@@ -104,7 +104,13 @@
   Search: {{ search_query }} <span class="sub">({{ search_results | length }} match{{ '' if search_results | length == 1 else 'es' }})</span>
 </div>
 {% if search_results %}
-<div class="grid" data-queue-source="Search: {{ search_query }}">
+{% if grouped_search_results %}
+{# 'Group sets' (display only): the plain and grouped renderings are both in the DOM; the
+   checkbox (script below) shows one. Set cards have no path strip: they link to the set. #}
+<style>.grid[hidden]{display:none !important;}</style>
+<div style="margin:0 0 10px;">{{ macros.grid_group_sets_toggle('files-search') }}</div>
+{% endif %}
+<div class="grid" id="files-search-grid" data-queue-source="Search: {{ search_query }}"{% if grouped_search_results %} hidden{% endif %}>
   {% for f in search_results %}
   {# Plain wrapper, NOT .card: macros.card already renders the card (and its
      data-file-id for the photo queue) — nesting another .card would double the
@@ -119,6 +125,21 @@
   </div>
   {% endfor %}
 </div>
+{% if grouped_search_results %}
+<div class="grid" id="files-search-grid-grouped" data-queue-source="Search: {{ search_query }}">
+  {% for f in grouped_search_results %}
+  {% if f.kind == 'set' %}{{ macros.grid_set_card(f, 'match(es)') }}{% else %}
+  <div style="min-width:0;">
+    {% set folder_part = f.path.rsplit('/', 1)[0] if '/' in f.path else '' %}
+    <a class="sub" style="font-size:12px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 2px 2px;"
+       href="/files/{{ folder_part | urlencode }}"
+       title="Open the folder this match lives in — {{ f.path }}">{{ f.path }}</a>
+    {{ macros.card(f) }}
+  </div>
+  {% endif %}
+  {% endfor %}
+</div>
+{% endif %}
 {% if search_truncated %}
 <div class="sub" style="margin-top:12px;">Showing the first {{ search_results | length }} matches — refine the pattern to narrow it down.</div>
 {% endif %}
@@ -317,6 +338,17 @@
 {% block scripts %}
 {% if fm %}<script src="/static/file-manager.js"></script>{% endif %}
 <script>
+{% if grouped_search_results %}
+// 'Group sets' on the path-search grid: flip between the plain and the grouped rendering.
+(function () {
+  var plain = document.getElementById('files-search-grid');
+  var grouped = document.getElementById('files-search-grid-grouped');
+  if (!plain || !grouped || !window.wireGridGroupSets) return;
+  function apply(on) { grouped.hidden = !on; plain.hidden = !!on; }
+  var ctl = window.wireGridGroupSets({ prefix: 'files-search', kind: 'files-search', onChange: apply });
+  apply(ctl.enabled());
+})();
+{% endif %}
 document.querySelectorAll('.file-heart-btn').forEach(function (btn) {
   wireHeartButton(btn, '/api/files/' + btn.dataset.fileId + '/favorite');
 });

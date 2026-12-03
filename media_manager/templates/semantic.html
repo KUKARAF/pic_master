@@ -24,11 +24,24 @@
 {% endif %}
 
 {% if files %}
-<div class="grid" data-queue-source="Semantic: {{ q }}">
+{% if grouped_files %}
+{# 'Group sets' (display only), per page: this page's 60 ranked results are grouped; a set
+   split across pages shows on each page with its partial count. #}
+<style>.grid[hidden]{display:none !important;}</style>
+<div style="margin:0 0 10px;">{{ macros.grid_group_sets_toggle('semantic') }}</div>
+{% endif %}
+<div class="grid" id="semantic-grid" data-queue-source="Semantic: {{ q }}"{% if grouped_files %} hidden{% endif %}>
   {% for f in files %}
   {{ macros.card(f, star_href='/similar/' ~ f.id, star_title='Find similar images') }}
   {% endfor %}
 </div>
+{% if grouped_files %}
+<div class="grid" id="semantic-grid-grouped" data-queue-source="Semantic: {{ q }}">
+  {% for f in grouped_files %}
+  {% if f.kind == 'set' %}{{ macros.grid_set_card(f, 'photo(s)') }}{% else %}{{ macros.card(f, star_href='/similar/' ~ f.id, star_title='Find similar images') }}{% endif %}
+  {% endfor %}
+</div>
+{% endif %}
 <div class="semantic-paging" style="display:flex;gap:12px;justify-content:center;margin:20px 0;">
   {% if page > 1 %}<a class="btn-similar" href="/semantic?q={{ q | urlencode }}&model={{ model }}&page={{ page - 1 }}">← Previous</a>{% endif %}
   <span class="sub">Page {{ page }}</span>
@@ -41,6 +54,17 @@
 
 {% block scripts %}
 <script>
+{% if grouped_files %}
+// 'Group sets' on the semantic grid: flip between the plain and the grouped rendering.
+(function () {
+  var plain = document.getElementById('semantic-grid');
+  var grouped = document.getElementById('semantic-grid-grouped');
+  if (!plain || !grouped || !window.wireGridGroupSets) return;
+  function apply(on) { grouped.hidden = !on; plain.hidden = !!on; }
+  var ctl = window.wireGridGroupSets({ prefix: 'semantic', kind: 'semantic', onChange: apply });
+  apply(ctl.enabled());
+})();
+{% endif %}
 document.querySelectorAll('.file-heart-btn').forEach(function (btn) {
   wireHeartButton(btn, '/api/files/' + btn.dataset.fileId + '/favorite');
 });

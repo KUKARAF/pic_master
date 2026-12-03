@@ -30,12 +30,15 @@
 {% endif %}
 
 {% if files %}
+{# 'Group sets' prefix/kind: 'tag' on the tag page (shared with its review block below),
+   'search' on every other search mode (chips, category, q, near-here). #}
+{% set grid_prefix = 'tag' if tag else 'search' %}
 <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:16px;">
   <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
     <button type="button" id="select-many-btn" class="btn-similar">Select many</button>
     <button type="button" id="bulk-set-btn" class="btn-similar">+ Add to set</button>
     <span id="bulk-set-status" class="sub"></span>
-    {% if tag %}{{ macros.grid_group_sets_toggle('tag') }}{% endif %}
+    {{ macros.grid_group_sets_toggle(grid_prefix) }}
   </div>
   {% if tag %}
   {{ macros.sort_controls(sort, order, {'tag': tag}) }}
@@ -49,12 +52,13 @@
   {% endfor %}
 </div>
 {% if grouped_files %}
-{# Tag page 'Group sets': same photos, set members collapsed into set cards (no select
-   checkbox on those). Both grids are rendered (grouped visible = box ticked by default); the checkbox shows one and hides the
-   other (JS below), so bulk actions only ever see the visible grid's photo cards. #}
+{# 'Group sets' (every search mode): same photos, set members collapsed into set cards (no
+   select checkbox on those). Both grids are rendered (grouped visible = box ticked by default);
+   the checkbox shows one and hides the other (JS below), so bulk actions only ever see the
+   visible grid's photo cards. #}
 <div class="grid" id="results-grid-grouped" data-queue-source="{{ queue_label }}">
   {% for f in grouped_files %}
-  {% if f.kind == 'set' %}{{ macros.grid_set_card(f, 'tagged photo(s)') }}{% else %}{{ macros.card(f, selectable=True) }}{% endif %}
+  {% if f.kind == 'set' %}{{ macros.grid_set_card(f, 'tagged photo(s)' if tag else 'photo(s)') }}{% else %}{{ macros.card(f, selectable=True) }}{% endif %}
   {% endfor %}
 </div>
 {% endif %}
@@ -219,6 +223,30 @@ document.querySelectorAll('.tag-cancel-btn').forEach(function(btn) {
   window.__resultsGridSelectMode = { setSelectMode: setSelectMode };
 })();
 
+/* 'Group sets' on the results grid (every search mode). The plain and the grouped
+   renderings of the same photos are both in the DOM; the checkbox shows one and hides the
+   other, and the selection is cleared on every swap, so bulk actions only ever act on the
+   photo cards the user can see. The tag page's review block reuses window.__resultsGridCtl
+   and hooks window.__resultsOnGroupChange to keep its swipe side in step. */
+(function() {
+  const plainGrid = document.getElementById('results-grid');
+  const groupedGrid = document.getElementById('results-grid-grouped');
+  function applyGridView(on) {
+    if (!plainGrid || !groupedGrid) return;   // nothing to group: the plain grid is the only one
+    groupedGrid.hidden = !on;
+    plainGrid.hidden = !!on;
+    if (window.__resultsClearSelection) window.__resultsClearSelection();  // never act on unseen photos
+  }
+  window.__resultsApplyGridView = applyGridView;
+  const gridPrefix = {{ ('tag' if tag else 'search') | tojson }};
+  window.__resultsGridCtl = window.wireGridGroupSets({ prefix: gridPrefix, kind: gridPrefix,
+    onChange: function(on) {
+      applyGridView(on);
+      if (window.__resultsOnGroupChange) window.__resultsOnGroupChange(on);
+    } });
+  applyGridView(window.__resultsGridCtl.enabled());
+})();
+
 /* Bulk "Add to set" — pick/create a target set (same keyboard-first modal as the
    photo page), then check any number of result cards and add them all at once. */
 (function() {
@@ -292,32 +320,24 @@ document.querySelectorAll('.tag-cancel-btn').forEach(function(btn) {
   // 'Group sets' (default review only): candidates sharing a set become one 'set' card.
   // The grid's 'Group sets' checkbox and this one are the SAME setting on this page: either
   // one flips the grid (plain <-> grouped), the review stack (all modes) and the other box.
-  const gridCtl = window.wireGridGroupSets({ prefix: 'tag', kind: 'tag',
-    onChange: function(on) { syncGroup(on, 'grid'); } });
+  // The grid's checkbox is wired in the results block above (window.__resultsGridCtl, prefix 'tag').
+  const gridCtl = window.__resultsGridCtl;
   const groupCtl = window.wireGroupSetsToggle({ prefix: 'tag', kind: 'tag',
     onChange: function(on) { syncGroup(on, 'swipe'); } });
   const swipeGroupCb = document.getElementById('tag-group-sets');
-  function applyGridView(on) {
-    const plain = document.getElementById('results-grid');
-    const grouped = document.getElementById('results-grid-grouped');
-    if (!plain || !grouped) return;
-    grouped.hidden = !on;
-    plain.hidden = !!on;
-    if (window.__resultsClearSelection) window.__resultsClearSelection();  // never act on unseen photos
-  }
   function syncGroup(on, source) {
     if (source === 'grid') {
       if (swipeGroupCb) swipeGroupCb.checked = on;
       try { localStorage.setItem('mm_swipe_group_sets_tag', on ? '1' : '0'); } catch (e) {}
     } else {
       gridCtl.set(on);
+      window.__resultsApplyGridView(on);
     }
-    applyGridView(on);
     if (tagStack && tagStack.reset) tagStack.reset();
   }
+  window.__resultsOnGroupChange = function(on) { syncGroup(on, 'grid'); };
   // Initial state: the grid box wins (per-page-kind memory), the swipe box follows it.
   if (swipeGroupCb) swipeGroupCb.checked = gridCtl.enabled();
-  applyGridView(gridCtl.enabled());
   const setOps = window.swipeSetCardOps('tag', function() { return tagLabel; });
   const chooser = document.getElementById('tag-review-chooser');
   const stackWrap = document.getElementById('tag-swipe-stack');
