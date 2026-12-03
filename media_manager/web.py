@@ -77,7 +77,7 @@ from media_manager.media_manager import MediaManager, _parse_query, scan_folder
 from media_manager.object_encoder import ObjectEncoder
 from media_manager.remote_tag_trainer import _downscale_jpeg
 from media_manager import cover_photo
-from media_manager.set_grouping import group_cards_by_set
+from media_manager.set_grouping import group_cards_by_set, collapse_photos_by_set
 from media_manager.similarity import adjusted_centroid, fuse_zscores, mean_normalized_centroid, top_k_indices
 from media_manager.swipe_support import bias_reorder
 from media_manager import job_queue
@@ -3573,8 +3573,19 @@ def create_app(data_root: str) -> FastAPI:
                 files = _enrich_rows(rows, distances=_distance_map(file_rows, sort, lat, lon))
             queue_label = 'Near here'
 
+        # Tag grid 'Group sets' (display only): the grid is not paginated (the tag fetch is
+        # capped at 200 above), so the whole ordered result list is grouped. The template
+        # renders BOTH variants and the checkbox flips between them client-side; None =
+        # nothing to group (the checkbox is then hidden).
+        grouped_files = None
+        if tag and not f and files:
+            collapsed = _collapse_grid_cards(files)
+            if any(c.get('kind') == 'set' for c in collapsed):
+                grouped_files = collapsed
+
         return templates.TemplateResponse(request, 'search.html', {
             'files': files,
+            'grouped_files': grouped_files,
             'q': q,
             'tag': tag,
             'start': start,
@@ -8636,6 +8647,33 @@ def create_app(data_root: str) -> FastAPI:
             raw_cards, sets_by_file,
             member_count=lambda sid: len(_eligible_set_rows(sid)))[:count]
 
+    def _collapse_grid_cards(cards, multi_set=False, min_group=2):
+        """Display-only 'Group sets' for a photo GRID (see the how-to block in
+        media_manager/set_grouping.py). `cards` = the FULL ordered list of _enrich_rows
+        cards (call this BEFORE paging). Returns the same order with grouped photos
+        replaced by one set card at the position of the set's first photo:
+        {'kind':'set','id','name','studio','image_count' (shown photos),'total_count' (whole
+        set),'thumb_id','people'}; other cards pass through unchanged. Defaults (tag-style):
+        one set per photo, min 2 photos per group. Person-style: multi_set=True, min_group=1."""
+        if not cards:
+            return []
+        sets_map = manual.get_sets_for_checksums([c['checksum'] for c in cards])
+        entries = collapse_photos_by_set(cards, {c['id']: sets_map.get(c['checksum'], []) for c in cards},
+                                         key=lambda c: c['id'], multi_set=multi_set, min_group=min_group)
+        out, set_cards = [], []
+        for e in entries:
+            if e['kind'] == 'photo':
+                out.append(e['item'])
+                continue
+            sc = {'kind': 'set', 'id': e['set_id'], 'name': e['name'], 'studio': e['studio'],
+                  'image_count': len(e['items']),
+                  'total_count': len(manual.get_files_by_set(e['set_id'], limit=1000000)),
+                  'thumb_id': e['items'][0]['id']}
+            out.append(sc)
+            set_cards.append(sc)
+        _attach_set_people([set_cards])
+        return out
+
     @app.post('/api/sets/{set_id}/bulk-decision')
     def api_set_bulk_decision(set_id: int, body: SetBulkDecisionBody):
         """Whole-set write behind a grouped swipe card (see _group_cards_by_set).
@@ -9107,7 +9145,24 @@ def create_app(data_root: str) -> FastAPI:
         with open(log_path, errors='replace') as f:
             return PlainTextResponse(f.read())
 
-    def _next_tag_suggestions_by_model(label, model_kind, count, exclude_ids):
+    def _next_tag_suggestions_by_model(label, model_kind, count, exclude_ids, group_sets=False, exclude_refs=()):
+        """_tag_model_candidates plus the same 'Group sets' step as _next_tag_suggestions:
+        group_sets=True ranks a bigger pool (so a set's siblings are in view), then
+        _group_cards_by_set collapses candidates sharing a set into one 'set' card
+        (whole-image tag only, so its bbox is dropped; individual cards keep theirs).
+        `exclude_refs` carries the 'set:<id>' refs the client already decided."""
+        if not group_sets:
+            return _tag_model_candidates(label, model_kind, count, exclude_ids)
+        pool = _tag_model_candidates(label, model_kind, max(count * 10, GROUP_SETS_POOL), exclude_ids)
+        grouped = _group_cards_by_set(pool, count, exclude_refs)
+        set_cards = [c for c in grouped if c.get('kind') == 'set']
+        if set_cards:
+            _attach_file_meta(set_cards)   # individual cards already carry their meta
+            for c in set_cards:
+                c.pop('bbox', None)
+        return grouped
+
+    def _tag_model_candidates(label, model_kind, count, exclude_ids):
         """Candidate ranking for the "find more" swipe view — same shape as
         _next_tag_suggestions (same decided/exclude filtering, same
         _attach_file_meta response), but scored by a trained classifier
@@ -9235,9 +9290,11 @@ def create_app(data_root: str) -> FastAPI:
         ]), label)
 
     @app.post('/api/tags/{label}/suggestions/next-by-model')
-    def api_next_tag_suggestions_by_model(label: str, body: SwipeExcludeBody, model: str = TAG_DEFAULT_SPACE, count: int = 10):
+    def api_next_tag_suggestions_by_model(label: str, body: SwipeExcludeBody, model: str = TAG_DEFAULT_SPACE,
+                                          count: int = 10, group_sets: bool = True):
         exclude_ids = {int(x) for x in body.exclude if x.isdigit()}
-        cards = _next_tag_suggestions_by_model(label, model, count, exclude_ids)
+        cards = _next_tag_suggestions_by_model(label, model, count, exclude_ids,
+                                               group_sets=group_sets, exclude_refs=body.exclude)
         return {'cards': cards}
 
     @app.get('/api/vocab')

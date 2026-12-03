@@ -156,21 +156,8 @@
 
   // A collapsed set card (mixed into the grid when "Group sets" is on) —
   // links to the whole set; shows this person's slice count + the set roster.
-  function setCardHtml(s) {
-    var thumb = s.thumb_id != null
-      ? '<img src="/thumb/' + s.thumb_id + '" alt="' + escapeHtml(s.name) + '" loading="lazy">'
-      : '<div style="aspect-ratio:1;background:#070D07;display:flex;align-items:center;justify-content:center;font-size:2rem;">🗂️</div>';
-    return (
-      '<div class="card">' +
-        '<a class="card-img-link" href="/sets/' + s.id + '">' + thumb + '</a>' +
-        '<span class="score-badge">SET</span>' +
-        '<div class="card-body">' +
-          '<a class="card-name" href="/sets/' + s.id + '" title="' + escapeHtml(s.name) + '">' + escapeHtml(s.name) + '</a>' +
-          setMetaLineHtml(s) +
-          '<div class="sub" style="font-size:0.78rem;">' + s.image_count + ' photo(s) of this person</div>' +
-        '</div>' +
-      '</div>'
-    );
+  function setCardHtml(s) {  // shared renderer: app.js gridSetCardHtml
+    return window.gridSetCardHtml(s, s.image_count + ' photo(s) of this person');
   }
 
   function cardHtml(f) {

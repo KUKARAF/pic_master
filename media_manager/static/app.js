@@ -530,6 +530,74 @@
     return { enabled: enabled, query: function () { return '&group_sets=' + (enabled() ? 'true' : 'false'); } };
   };
 
+  // GRID 'Group sets' (display-only collapse of photo grids; how-to in
+  // media_manager/set_grouping.py). wireGridGroupSets({prefix, kind, onChange}) wires the
+  // checkbox #{prefix}-grid-group-sets (macro grid_group_sets_toggle): default ON, the
+  // choice is remembered per page `kind` in localStorage. Returns {enabled, query, set}.
+  window.wireGridGroupSets = function (opts) {
+    const cb = document.getElementById(opts.prefix + '-grid-group-sets');
+    const key = 'mm_grid_group_sets_' + (opts.kind || opts.prefix);
+    function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+    if (cb) {
+      cb.checked = lsGet(key) !== '0';
+      cb.addEventListener('change', function () {
+        try { localStorage.setItem(key, cb.checked ? '1' : '0'); } catch (e) {}
+        if (opts.onChange) opts.onChange(cb.checked);
+      });
+    }
+    const enabled = function () { return cb ? cb.checked : true; };
+    return {
+      enabled: enabled,
+      query: function () { return '&group_sets=' + (enabled() ? 'true' : 'false'); },
+      set: function (on) {
+        if (!cb) return;
+        cb.checked = !!on;
+        try { localStorage.setItem(key, on ? '1' : '0'); } catch (e) {}
+      },
+    };
+  };
+
+  // A set's studio + linked-face "@name" tags on their own line (mirrors _macros.html's
+  // set_meta_line). '' when neither exists.
+  function attrEsc(v) {   // also escapes quotes: safe inside attribute values
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  window.setMetaLineHtml = function (s) {
+    if (!s.studio && !(s.people && s.people.length)) return '';
+    let inner = s.studio ? '<span class="set-studio">' + attrEsc(s.studio) + '</span>' : '';
+    inner += (s.people || []).map(function (p) {
+      const age = p.age != null
+        ? '<span class="set-person-age' + (p.gender === 'male' ? ' gender-male' : p.gender === 'female' ? ' gender-female' : '') + '">' + Math.round(p.age) + '</span>'
+        : '';
+      return '<span class="set-people-tag">@' + attrEsc(p.name) + age + '</span>';
+    }).join('');
+    return '<span class="set-meta-line">' + inner + '</span>';
+  };
+
+  // Shared set-card markup for JS-built grids (server-rendered ones use macro
+  // grid_set_card). `s` = {id, name, studio, thumb_id, people}; `countLabel` is the line
+  // under the name, e.g. '3 of 12 tagged photos'. No select checkbox: set cards are not
+  // selectable as photos.
+  window.gridSetCardHtml = function (s, countLabel) {
+    const esc = attrEsc;
+    const thumb = s.thumb_id != null
+      ? '<img src="/thumb/' + s.thumb_id + '" alt="' + esc(s.name) + '" loading="lazy">'
+      : '<div style="aspect-ratio:1;background:#070D07;display:flex;align-items:center;justify-content:center;font-size:2rem;">🗂️</div>';
+    return (
+      '<div class="card">' +
+        '<a class="card-img-link" href="/sets/' + s.id + '">' + thumb + '</a>' +
+        '<span class="score-badge">SET</span>' +
+        '<div class="card-body">' +
+          '<a class="card-name" href="/sets/' + s.id + '" title="' + esc(s.name) + '">' + esc(s.name) + '</a>' +
+          window.setMetaLineHtml(s) +
+          '<div class="sub" style="font-size:0.78rem;">' + esc(countLabel || '') + '</div>' +
+        '</div>' +
+      '</div>'
+    );
+  };
+
   // Grouped 'set' suggestion cards (see media_manager/set_grouping.py for the card
   // contract). isSetCard(card) -> kind === 'set'.
   window.isSetCard = function (card) { return !!card && card.kind === 'set'; };
