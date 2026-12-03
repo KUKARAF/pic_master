@@ -189,7 +189,36 @@ def test_entity_prompts_wired_before_photo_only_early_return():
     to a plain GET to /search."""
     js = os.path.join(os.path.dirname(web.__file__), 'static', 'app.js')
     src = open(js, encoding='utf-8').read()
-    assert src.index("querySelectorAll('.entity-prompts')") < src.index('const fileId = window.MEDIA_FILE_ID;')
+    assert src.index("querySelectorAll('.steering-open-btn')") < src.index('const fileId = window.MEDIA_FILE_ID;')
+
+
+def test_api_update_prompt(env):
+    app, db, manual, ids, client = env
+    pid = client.post('/api/prompts/set/7', json={'prompt': 'old', 'polarity': 'positive'}).json()['id']
+    r = client.put(f'/api/prompts/set/7/{pid}', json={'prompt': '  new text '})
+    assert r.status_code == 200, r.text
+    rows = client.get('/api/prompts/set/7').json()
+    assert rows[0]['prompt'] == 'new text' and rows[0]['polarity'] == 'positive'
+    assert client.put(f'/api/prompts/set/7/{pid}', json={'prompt': 'x', 'polarity': 'negative'}).status_code == 200
+    assert client.get('/api/prompts/set/7').json()[0]['polarity'] == 'negative'
+    assert client.put(f'/api/prompts/set/7/{pid}', json={'prompt': ' '}).status_code == 400
+    assert client.put(f'/api/prompts/set/7/{pid}', json={'prompt': 'x', 'polarity': 'up'}).status_code == 400
+    assert client.put('/api/prompts/set/7/99999', json={'prompt': 'x'}).status_code == 404
+    assert client.put(f'/api/prompts/bogus/7/{pid}', json={'prompt': 'x'}).status_code == 400
+
+
+def test_steering_button_wired_on_detail_pages():
+    t = os.path.join(os.path.dirname(web.__file__), 'templates')
+
+    def read(n):
+        return open(os.path.join(t, n), encoding='utf-8').read()
+    macros = read('_macros.html')
+    assert 'macro steering_button(' in macros and 'macro entity_prompts(' not in macros
+    assert "steering_button('tag'" in read('search.html')
+    assert "steering_button('category'" in read('category_detail.html')
+    assert "steering_button('set'" in read('set_detail.html')
+    js = open(os.path.join(os.path.dirname(web.__file__), 'static', 'app.js'), encoding='utf-8').read()
+    assert 'window.openSteeringModal' in js
 
 
 if __name__ == '__main__':

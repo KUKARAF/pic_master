@@ -964,6 +964,19 @@ class ManualDB(ThreadLocalDB):
         self.conn.commit()
         return cur.lastrowid
 
+    def update_entity_prompt(self, prompt_id, prompt, polarity=None):
+        """Edit a stored prompt's text (and optionally polarity). False if no such id."""
+        if polarity is not None and polarity not in ('positive', 'negative'):
+            raise ValueError(f"polarity must be 'positive' or 'negative', got {polarity!r}")
+        cur = self.conn.cursor()
+        if polarity is None:
+            cur.execute('UPDATE entity_prompts SET prompt = ? WHERE id = ?', (prompt.strip(), prompt_id))
+        else:
+            cur.execute('UPDATE entity_prompts SET prompt = ?, polarity = ? WHERE id = ?',
+                        (prompt.strip(), polarity, prompt_id))
+        self.conn.commit()
+        return cur.rowcount > 0
+
     def remove_entity_prompt(self, prompt_id):
         cur = self.conn.cursor()
         cur.execute('DELETE FROM entity_prompts WHERE id = ?', (prompt_id,))

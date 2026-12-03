@@ -2675,60 +2675,177 @@
     if (!isNaN(ts)) el.textContent = new Date(ts * 1000).toLocaleString();
   });
 
-  // Entity steering prompts (tag/category/set pages): positive/negative text
-  // anchors managed via /api/prompts/{kind}/{entity_key}, folded server-side
-  // into that entity's swipe-suggestion Rocchio centroid. One generic widget,
-  // reused wherever macros.entity_prompts(kind, entity_key) is rendered.
-  document.querySelectorAll('.entity-prompts').forEach(function (root) {
-    var kind = root.dataset.kind;
-    var entityKey = root.dataset.entityKey;
-    var base = '/api/prompts/' + encodeURIComponent(kind) + '/' + encodeURIComponent(entityKey);
-    var list = root.querySelector('.entity-prompts-list');
-    var form = root.querySelector('.entity-prompts-form');
-    var input = root.querySelector('.entity-prompts-input');
-    var polaritySelect = root.querySelector('.entity-prompts-polarity');
+  // Steering-prompts modal: ONE implementation for every entity kind
+  // (tag/category/set/... -- whatever web.py's ENTITY_PROMPT_KINDS registers).
+  // openSteeringModal(kind, entityKey, label) shows positive/negative text
+  // descriptors with add / edit / delete against /api/prompts/{kind}/{key}.
+  // Any element macros.steering_button(...) renders (.steering-open-btn) opens it.
+  var steeringBtns = [];
+  function steeringBase(kind, key) {
+    return '/api/prompts/' + encodeURIComponent(kind) + '/' + encodeURIComponent(key);
+  }
+  function setSteeringCount(kind, key, n) {
+    steeringBtns.forEach(function (b) {
+      if (b.dataset.kind === kind && b.dataset.entityKey === String(key)) {
+        b.textContent = 'Steering (' + n + ')';
+      }
+    });
+  }
+  function openSteeringModal(kind, entityKey, label) {
+    var base = steeringBase(kind, entityKey);
+    var prev = document.activeElement;
+    var overlay = document.createElement('div');
+    overlay.className = 'steering-overlay';
+    overlay.innerHTML =
+      '<div class="steering-box" role="dialog" aria-modal="true" aria-label="Steering prompts">' +
+      '<div class="steering-head"><span class="steering-title"></span>' +
+      '<button type="button" class="steering-close" aria-label="Close">×</button></div>' +
+      '<div class="sub steering-help">Text descriptors that steer the swipe suggestions. A positive one works even before anything is confirmed.</div>' +
+      '<div class="steering-sections"></div></div>';
+    overlay.querySelector('.steering-title').textContent = 'Steering: ' + (label || entityKey);
+    var sections = overlay.querySelector('.steering-sections');
+    var prompts = [];
 
-    function render(prompts) {
-      list.innerHTML = '';
-      prompts.forEach(function (p) {
-        var li = document.createElement('li');
-        li.style.marginBottom = '4px';
-        var sign = p.polarity === 'positive' ? '+' : '−';
-        li.innerHTML = '<span style="font-weight:500;">' + sign + '</span> ' + escapeHtml(p.prompt) +
-          ' <button type="button" class="entity-prompt-remove btn-similar" data-id="' + p.id +
-          '" style="padding:0 6px;margin-left:6px;">✕</button>';
-        list.appendChild(li);
-      });
-      if (!prompts.length) {
-        list.innerHTML = '<li class="sub">No steering prompts yet.</li>';
+    function close() {
+      document.removeEventListener('keydown', onKey, true);
+      overlay.remove();
+      if (prev && prev.focus) prev.focus();
+    }
+    function onKey(e) {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+      else if (e.key === 'Tab') {   // keep focus inside the dialog
+        var f = overlay.querySelectorAll('button, input, select');
+        if (!f.length) return;
+        var first = f[0], last = f[f.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      } else if (e.key.length === 1 || e.key === 'Enter' || e.key.indexOf('Arrow') === 0) {
+        e.stopPropagation();   // don't trigger page shortcuts (swipe keys etc.) while typing
       }
     }
+    function api(method, url, body) {
+      return fetch(url, {
+        method: method, headers: { 'Content-Type': 'application/json' },
+        body: body ? JSON.stringify(body) : undefined,
+      }).then(function (r) {
+        if (!r.ok) return r.json().catch(function () { return {}; }).then(function (d) {
+          throw new Error(d.detail || 'Request failed');
+        });
+        return r.json();
+      });
+    }
+    function fail(err) { showToast(err.message, 'error'); }
 
-    function load() {
-      fetch(base).then(function (r) { return r.json(); }).then(render);
+    function buildSection(polarity) {
+      var sec = document.createElement('div');
+      sec.className = 'steering-section steering-' + polarity;
+      sec.dataset.polarity = polarity;
+      sec.innerHTML = '<div class="section-title">' + (polarity === 'positive' ? '+ Positive' : '− Negative') +
+        '</div><ul class="steering-list"></ul>' +
+        '<form class="steering-add"><input type="text" class="steering-input" autocomplete="off" ' +
+        'aria-label="Add ' + polarity + ' descriptor" placeholder="' +
+        (polarity === 'positive' ? 'e.g. a red car' : 'e.g. a toy car') + '">' +
+        '<button type="submit" class="btn-similar">Add</button></form>';
+      sec.querySelector('form').addEventListener('submit', function (e) {
+        e.preventDefault();
+        var input = sec.querySelector('.steering-input');
+        var text = input.value.trim();
+        if (!text) return;
+        api('POST', base, { prompt: text, polarity: polarity }).then(function (p) {
+          prompts.push({ id: p.id, prompt: p.prompt, polarity: p.polarity });
+          render();
+          sec.querySelector('.steering-input').focus();
+        }).catch(fail);
+      });
+      return sec;
+    }
+    var secs = { positive: buildSection('positive'), negative: buildSection('negative') };
+    sections.appendChild(secs.positive);
+    sections.appendChild(secs.negative);
+
+    function renderItem(p) {
+      var li = document.createElement('li');
+      li.className = 'steering-item';
+      var span = document.createElement('span');
+      span.className = 'steering-text';
+      span.textContent = p.prompt;
+      var edit = document.createElement('button');
+      edit.type = 'button'; edit.className = 'btn-similar steering-edit';
+      edit.textContent = 'Edit'; edit.setAttribute('aria-label', 'Edit descriptor');
+      var del = document.createElement('button');
+      del.type = 'button'; del.className = 'btn-similar steering-del';
+      del.textContent = '✕'; del.setAttribute('aria-label', 'Delete descriptor');
+      del.addEventListener('click', function () {
+        api('DELETE', base + '/' + p.id).then(function () {
+          prompts = prompts.filter(function (x) { return x.id !== p.id; });
+          render();
+        }).catch(fail);
+      });
+      edit.addEventListener('click', function () {
+        li.innerHTML = '';
+        var form = document.createElement('form');
+        form.className = 'steering-add';
+        var input = document.createElement('input');
+        input.type = 'text'; input.className = 'steering-input'; input.value = p.prompt;
+        input.setAttribute('aria-label', 'Edit descriptor');
+        var save = document.createElement('button');
+        save.type = 'submit'; save.className = 'btn-similar'; save.textContent = 'Save';
+        var cancel = document.createElement('button');
+        cancel.type = 'button'; cancel.className = 'btn-similar'; cancel.textContent = 'Cancel';
+        form.appendChild(input); form.appendChild(save); form.appendChild(cancel);
+        li.appendChild(form);
+        input.focus(); input.select();
+        cancel.addEventListener('click', render);
+        form.addEventListener('submit', function (e) {
+          e.preventDefault();
+          var text = input.value.trim();
+          if (!text) return;
+          api('PUT', base + '/' + p.id, { prompt: text }).then(function () {
+            p.prompt = text; render();
+          }).catch(fail);
+        });
+      });
+      li.appendChild(span); li.appendChild(edit); li.appendChild(del);
+      return li;
+    }
+    function render() {
+      ['positive', 'negative'].forEach(function (pol) {
+        var ul = secs[pol].querySelector('.steering-list');
+        ul.innerHTML = '';
+        var items = prompts.filter(function (p) { return p.polarity === pol; });
+        items.forEach(function (p) { ul.appendChild(renderItem(p)); });
+        if (!items.length) {
+          var li = document.createElement('li');
+          li.className = 'sub'; li.textContent = 'None yet.';
+          ul.appendChild(li);
+        }
+      });
+      setSteeringCount(kind, entityKey, prompts.length);
     }
 
-    form.addEventListener('submit', function (e) {
+    overlay.addEventListener('mousedown', function (e) { if (e.target === overlay) close(); });
+    overlay.querySelector('.steering-close').addEventListener('click', close);
+    document.addEventListener('keydown', onKey, true);
+    document.body.appendChild(overlay);
+    render();
+    secs.positive.querySelector('.steering-input').focus();
+    fetch(base).then(function (r) { return r.json(); }).then(function (rows) {
+      prompts = rows; render();
+    }).catch(fail);
+    return { close: close };
+  }
+  window.openSteeringModal = openSteeringModal;
+
+  steeringBtns = Array.prototype.slice.call(document.querySelectorAll('.steering-open-btn'));
+  steeringBtns.forEach(function (btn) {
+    btn.addEventListener('click', function (e) {
       e.preventDefault();
-      var prompt = input.value.trim();
-      if (!prompt) return;
-      fetch(base, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: prompt, polarity: polaritySelect.value }),
-      }).then(function (r) {
-        if (!r.ok) return r.json().then(function (d) { throw new Error(d.detail || 'Failed to add prompt'); });
-        input.value = '';
-        load();
-      }).catch(function (err) { showToast(err.message); });
+      openSteeringModal(btn.dataset.kind, btn.dataset.entityKey, btn.dataset.label);
     });
-
-    list.addEventListener('click', function (e) {
-      var btn = e.target.closest('.entity-prompt-remove');
-      if (!btn) return;
-      fetch(base + '/' + btn.dataset.id, { method: 'DELETE' }).then(load);
-    });
-
-    load();
+    fetch(steeringBase(btn.dataset.kind, btn.dataset.entityKey))
+      .then(function (r) { return r.json(); })
+      .then(function (rows) { setSteeringCount(btn.dataset.kind, btn.dataset.entityKey, rows.length); })
+      .catch(function () {});
   });
 
   const fileId = window.MEDIA_FILE_ID;

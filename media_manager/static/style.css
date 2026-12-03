@@ -2628,3 +2628,16 @@ a.stat-tile .sub { text-decoration: none; }
   .fm-ml-row { grid-template-columns: 1fr; }
 }
 /* ======================== end File manager ======================== */
+
+/* Steering-prompts modal (app.js openSteeringModal) */
+.steering-overlay { position: fixed; inset: 0; z-index: 10000; background: rgba(0,0,0,0.7); display: flex; align-items: center; justify-content: center; padding: 12px; }
+.steering-box { background: var(--bg, #0b110b); border: 1px solid var(--accent); padding: 16px; width: 100%; max-width: 640px; max-height: 90vh; overflow-y: auto; box-sizing: border-box; }
+.steering-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; font-weight: 600; }
+.steering-close { background: none; border: 0; color: inherit; font-size: 1.6em; cursor: pointer; padding: 4px 10px; }
+.steering-sections { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 12px; }
+.steering-list { list-style: none; padding: 0; margin: 6px 0 10px; }
+.steering-item { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+.steering-item .steering-text { flex: 1; word-break: break-word; }
+.steering-add { display: flex; gap: 6px; flex: 1; }
+.steering-input { flex: 1; min-width: 0; padding: 8px; font-size: 16px; }
+@media (max-width: 600px) { .steering-sections { grid-template-columns: 1fr; } .steering-box { max-height: 100vh; } }

@@ -393,6 +393,11 @@ class EntityPromptBody(BaseModel):
     polarity: str = 'positive'
 
 
+class EntityPromptUpdateBody(BaseModel):
+    prompt: str
+    polarity: Optional[str] = None
+
+
 class SwipeExcludeBody(BaseModel):
     """Shared body for every swipe stack's buffer-refill endpoint. Sent as a
     POST body rather than a query-string `exclude` param because the client's
@@ -8515,6 +8520,18 @@ def create_app(data_root: str) -> FastAPI:
         if body.polarity not in ('positive', 'negative'):
             raise HTTPException(status_code=400, detail="polarity must be 'positive' or 'negative'")
         prompt_id = manual.add_entity_prompt(kind, entity_key, prompt, body.polarity)
+        return {'id': prompt_id, 'prompt': prompt, 'polarity': body.polarity}
+
+    @app.put('/api/prompts/{kind}/{entity_key}/{prompt_id}')
+    def api_update_entity_prompt(kind: str, entity_key: str, prompt_id: int, body: EntityPromptUpdateBody):
+        _check_entity_prompt_kind(kind)
+        prompt = body.prompt.strip()
+        if not prompt:
+            raise HTTPException(status_code=400, detail='prompt must not be empty')
+        if body.polarity is not None and body.polarity not in ('positive', 'negative'):
+            raise HTTPException(status_code=400, detail="polarity must be 'positive' or 'negative'")
+        if not manual.update_entity_prompt(prompt_id, prompt, body.polarity):
+            raise HTTPException(status_code=404, detail='Prompt not found')
         return {'id': prompt_id, 'prompt': prompt, 'polarity': body.polarity}
 
     @app.delete('/api/prompts/{kind}/{entity_key}/{prompt_id}')
