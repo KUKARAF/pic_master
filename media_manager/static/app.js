@@ -1032,7 +1032,7 @@
 
   // Shared, invalidated cache for the handful of "fetch the whole list" GET
   // endpoints hit repeatedly from client-side pickers (openEntitySearchModal
-  // below) and the search-palette preload further down — keyed by URL rather
+  // below) — keyed by URL rather
   // than by a notion of "entity type", since two different features can
   // legitimately want two different endpoints for what's conceptually the
   // same entity (e.g. the tag picker wants /api/vocab's full YOLO-World +
@@ -1964,686 +1964,223 @@
   }
 
   /* ------------------------------------------------------------------ */
-  /* Search palette — multi-facet chip search, every page.                 */
-  /* Type free text; matches across category/tag/face/set/filename are      */
-  /* ranked together as suggestions, Enter locks the highlighted one into a  */
-  /* removable chip, and chips AND-combine live against a preview grid.      */
+  /* Nav search — ONE query bar on every page. Calls POST                  */
+  /* /api/search/unified (media_manager/search_query.py syntax):            */
+  /* @person #tag category:x set:x (quote values with spaces), not / -      */
+  /* negates the next term, the rest is a SigLIP 2 text query. Results are  */
+  /* paged with "Load more"; the parsed query shows as chips.               */
   /* ------------------------------------------------------------------ */
-  /* Preloaded once, page-wide, the moment this script runs — not gated on the
-     palette ever being opened. Every tag/category/identity/set name+count is
-     small enough to hold entirely in memory, so suggestion ranking (fuzzy-
-     matching what's typed against these) never needs a network round trip;
-     only resolving a chip combination to actual matching photos/sets/people
-     needs the server (that's real checksum-set work). Reuses the same list
-     endpoints/shapes openEntitySearchModal's ENTITY_TYPE_CONFIGS already
-     fetches, so there's exactly one source of truth per entity type. */
-  var paletteCandidates = null; // [{type, value, label, count}, ...] once loaded
-  var paletteCandidatesPromise = (function () {
-    var sources = [
-      { type: 'category', url: '/api/categories', label: function (c) { return c.name; }, value: function (c) { return c.name; }, count: function (c) { return c.image_count || 0; } },
-      { type: 'location', url: '/api/locations', label: function (l) { return l.name; }, value: function (l) { return String(l.id); }, count: function (l) { return l.file_count || 0; } },
-      { type: 'city', url: '/api/cities', label: function (c) { return c.name + (c.country ? ', ' + c.country : ''); }, value: function (c) { return String(c.id); }, count: function (c) { return c.file_count || 0; } },
-      { type: 'tag', url: '/api/tags', label: function (t) { return t.tag; }, value: function (t) { return t.tag; }, count: function (t) { return t.count || 0; } },
-      { type: 'face', url: '/api/identities', label: function (i) { return i.name; }, value: function (i) { return i.name; }, count: function (i) { return i.count || 0; } },
-      { type: 'set', url: '/api/sets', label: function (s) {
-        var peopleText = (s.people || []).map(function (p) { return '@' + p.name + (p.age != null ? Math.round(p.age) : ''); }).join(' ');
-        var aliasText = (s.aliases || []).map(function (a) { return 'aka ' + a; }).join(' ');
-        return [s.name, s.studio || '', peopleText, aliasText].filter(Boolean).join(' — ');
-      }, value: function (s) { return String(s.id); }, count: function (s) { return s.image_count || 0; } },
-      { type: 'studio', url: '/api/studios', label: function (s) { return s.name; }, value: function (s) { return String(s.id); }, count: function (s) { return (s.set_count || 0) + (s.file_count || 0); } },
-    ];
-    return Promise.all(sources.map(function (src) {
-      return cachedGetJson(src.url).then(function (data) {
-        return data.map(function (item) {
-          return { type: src.type, value: src.value(item), label: src.label(item), count: src.count(item) };
-        });
-      });
-    })).then(function (lists) {
-      paletteCandidates = [].concat.apply([], lists);
-    }).catch(function (err) {
-      console.error('failed to preload search palette candidates:', err);
-      paletteCandidates = [];
-    });
-  })();
-
   (function () {
     var overlay = document.getElementById('palette-overlay');
     var input = document.getElementById('palette-input');
-    var navInput = document.getElementById('nav-search-input');
     if (!overlay || !input) return;
 
     var chipsEl = document.getElementById('palette-applied');
+    var noticeEl = document.getElementById('palette-notice');
     var countEl = document.getElementById('palette-count');
-    var suggestionsEl = document.getElementById('palette-suggestions');
     var gridEl = document.getElementById('palette-grid');
-    var viewAllEl = document.getElementById('palette-viewall');
-    var modeBtn = document.getElementById('palette-mode-btn');
-    var semanticNote = document.getElementById('palette-semantic-note');
-    var TAG_PLACEHOLDER = input.placeholder;
-    var SEMANTIC_PLACEHOLDER = 'describe the image, e.g. "sunset over the sea" · Tab = back to tag search';
-    var semanticMode = false;
-    try { semanticMode = localStorage.getItem('paletteMode') === 'semantic'; } catch (e) {}
-    var lastSemanticQuery = '';
+    var moreBtn = document.getElementById('palette-more-btn');
 
-    var chips = [];       // [{type, value}] — applied facet filters
-    var sortSpec = null;  // {field, dir} parsed from a "field:asc|desc" token, or null
-    var suggestions = []; // current in-memory suggestion list (flat, grouped by type in render)
-    var highlighted = 0;
-    var requestSeq = 0;   // guards against an in-flight grid request resolving out of order
+    var PAGE = 50;
+    // Interpretation kinds -> the prefix the user typed for them.
+    var KIND_PREFIX = { people: '@', tags: '#', categories: 'category:', sets: 'set:' };
+    var KIND_CHIP = { people: 'palette-chip-face', tags: 'palette-chip-tag', categories: 'palette-chip-category', sets: 'palette-chip-set' };
 
-    var FACET_LABELS = { category: 'CAT', location: 'LOC', city: 'CITY', tag: 'TAG', face: 'FACE', set: 'SET', studio: 'STUDIO', file: 'FILE' };
-    // Section headers for the grouped left-pane suggestions.
-    var TYPE_HEADINGS = { face: 'PEOPLE', tag: 'TAGS', category: 'CATEGORIES', location: 'LOCATIONS', city: 'CITIES', set: 'SETS', studio: 'STUDIOS', file: 'FILES' };
-    var TYPE_ORDER = ['face', 'tag', 'category', 'location', 'city', 'set', 'studio', 'file'];
-
-    // Text sort syntax: "field:asc|desc" anywhere in the input is parsed out into a
-    // sort chip. Aliases map onto the backend's sort keys.
-    var SORT_ALIASES = { age: 'age', date: 'added', added: 'added', modified: 'modified',
-                         filename: 'filename', name: 'filename', favorites: 'favorites', fav: 'favorites' };
-    var SORT_TOKEN_RE = /\b(age|date|added|modified|filename|name|favorites|fav)\s*:\s*(asc|desc)\b/i;
-
-    // Pull a sort token out of `text`; returns {clean, sort} where sort is
-    // {field, dir} (backend key) or null and clean is text with the token removed.
-    function parseSortToken(text) {
-      var m = text.match(SORT_TOKEN_RE);
-      if (!m) return { clean: text, sort: null };
-      var field = SORT_ALIASES[m[1].toLowerCase()];
-      var clean = (text.slice(0, m.index) + text.slice(m.index + m[0].length)).replace(/\s{2,}/g, ' ').trim();
-      return { clean: clean, sort: { field: field, dir: m[2].toLowerCase() } };
-    }
-
-    /* "cat /outs" — everything up to the last "/" is leftover text the user is
-       composing (kept untouched), everything after it is the fragment actively
-       matched against suggestions. No "/" at all means the whole box is the
-       fragment (the common single-word case), matching plain typing. */
-    function fragmentText() {
-      var v = input.value;
-      var i = v.lastIndexOf('/');
-      return i === -1 ? v : v.slice(i + 1);
-    }
-    function leftoverText() {
-      var v = input.value;
-      var i = v.lastIndexOf('/');
-      return i === -1 ? '' : v.slice(0, i);
-    }
-
-    function applyMode() {
-      if (modeBtn) {
-        modeBtn.textContent = semanticMode ? '\u2728 semantic' : 'Aa tags';
-        modeBtn.classList.toggle('is-semantic', semanticMode);
-        modeBtn.setAttribute('aria-pressed', semanticMode ? 'true' : 'false');
-      }
-      input.placeholder = semanticMode ? SEMANTIC_PLACEHOLDER : TAG_PLACEHOLDER;
-      if (semanticNote) semanticNote.style.display = semanticMode ? '' : 'none';
-      suggestionsEl.style.display = semanticMode ? 'none' : '';
-      chipsEl.style.display = semanticMode ? 'none' : '';
-      var loc = document.getElementById('palette-hasloc-btn');
-      if (loc) loc.style.display = semanticMode ? 'none' : '';
-    }
-    function setMode(on) {
-      semanticMode = !!on;
-      try { localStorage.setItem('paletteMode', semanticMode ? 'semantic' : 'tags'); } catch (e) {}
-      applyMode();
-      if (!semanticMode) updateSuggestions();
-      updateGrid();
-    }
+    var requestSeq = 0;
+    var debounceTimer = null;
+    // Current search: query text, paging cursor, and every file id loaded so far
+    // (in order) — that list is the photo viewer's queue.
+    var current = { q: '', nextOffset: 0, hasMore: false, ids: [], tilesEl: null };
 
     function open() {
       overlay.style.display = 'flex';
-      input.value = '';
       input.focus();
-      applyMode();
-      updateSuggestions();
-      updateGrid();
+      input.select();
     }
     function close() {
       overlay.style.display = 'none';
-      chips = [];
-      sortSpec = null;
-      suggestions = [];
-      highlighted = 0;
     }
 
-    // Applied filters (top of the left pane): the facet chips plus, if set, the
-    // sort chip (distinctly colored). Each removable.
-    function renderChips() {
-      chipsEl.innerHTML = '';
-      chips.forEach(function (c, i) {
-        var chip = document.createElement('span');
-        chip.className = 'palette-chip palette-chip-' + c.type;
-        var tag = document.createElement('span');
-        tag.className = 'palette-chip-tag';
-        tag.textContent = FACET_LABELS[c.type] || c.type.toUpperCase();
-        var val = document.createElement('span');
-        val.textContent = c.value;
-        var x = document.createElement('span');
-        x.className = 'palette-chip-x';
-        x.textContent = '×';
-        chip.appendChild(tag);
-        chip.appendChild(val);
-        chip.appendChild(x);
-        chip.title = 'remove';
-        chip.addEventListener('click', function () {
-          chips.splice(i, 1);
-          updateSuggestions();
-          updateGrid();
-        });
-        chipsEl.appendChild(chip);
-      });
-      if (sortSpec) {
-        var schip = document.createElement('span');
-        schip.className = 'palette-chip palette-chip-sort';
-        var stag = document.createElement('span');
-        stag.className = 'palette-chip-tag';
-        stag.textContent = 'SORT';
-        var sval = document.createElement('span');
-        sval.textContent = sortSpec.field + ' ' + (sortSpec.dir === 'asc' ? '▲' : '▼');
-        var sx = document.createElement('span');
-        sx.className = 'palette-chip-x';
-        sx.textContent = '×';
-        schip.appendChild(stag); schip.appendChild(sval); schip.appendChild(sx);
-        schip.title = 'remove sort';
-        schip.addEventListener('click', function () {
-          sortSpec = null;
-          renderChips();
-          updateGrid();
-        });
-        chipsEl.appendChild(schip);
-      }
-    }
-
-    // Left-pane "available filters", grouped by type with a header per group;
-    // click (or Enter on the highlighted row) applies it as a filter chip.
-    function renderSuggestions() {
-      suggestionsEl.innerHTML = '';
-      if (!suggestions.length) {
-        var empty = document.createElement('div');
-        empty.className = 'palette-empty';
-        empty.textContent = paletteCandidates === null ? '— loading… —' : '— no matching filters —';
-        suggestionsEl.appendChild(empty);
-        return;
-      }
-      var lastType = null;
-      suggestions.forEach(function (s, i) {
-        if (s.type !== lastType) {
-          lastType = s.type;
-          var h = document.createElement('div');
-          h.className = 'palette-suggestion-group';
-          h.textContent = TYPE_HEADINGS[s.type] || s.type.toUpperCase();
-          suggestionsEl.appendChild(h);
-        }
-        var row = document.createElement('div');
-        row.className = 'palette-suggestion-item' + (i === highlighted ? ' is-highlighted' : '');
-        row.style.borderLeftColor = i === highlighted ? 'var(--accent)' : 'transparent';
-        var tag = document.createElement('span');
-        tag.className = 'palette-suggestion-tag palette-chip-' + s.type;
-        tag.textContent = FACET_LABELS[s.type] || s.type.toUpperCase();
-        var label = document.createElement('span');
-        label.className = 'palette-suggestion-label';
-        label.textContent = s.label;
-        var count = document.createElement('span');
-        count.className = 'palette-suggestion-count';
-        count.textContent = s.count;
-        row.appendChild(tag);
-        row.appendChild(label);
-        row.appendChild(count);
-        row.addEventListener('click', function () {
-          highlighted = i;
-          commitHighlighted();
-        });
-        suggestionsEl.appendChild(row);
-      });
-    }
-
-    function section(label, count) {
-      var wrap = document.createElement('div');
-      wrap.className = 'palette-section';
-      var heading = document.createElement('div');
-      heading.className = 'palette-section-title';
-      heading.textContent = '> ' + label + ' (' + count + ')_';
-      wrap.appendChild(heading);
-      var tiles = document.createElement('div');
-      tiles.className = 'palette-tiles';
-      wrap.appendChild(tiles);
-      return { wrap: wrap, tiles: tiles };
-    }
-
-    function makeTile(href, thumbSrc, alt, caption, extraClass, metaEl) {
-      var tile = document.createElement('div');
-      tile.className = 'card palette-tile' + (extraClass ? ' ' + extraClass : '');
-      var link = document.createElement('a');
-      link.className = 'card-img-link';
-      link.href = href;
-      var img = document.createElement('img');
-      img.loading = 'lazy';
-      img.src = thumbSrc;
-      img.alt = alt;
-      link.appendChild(img);
-      var name = document.createElement('span');
-      name.className = 'palette-tile-name';
-      name.textContent = caption;
-      tile.appendChild(link);
-      tile.appendChild(name);
-      if (metaEl) tile.appendChild(metaEl);
-      return tile;
-    }
-
-    // A set's studio + linked-face "@name" (+ age/gender when known) tags, on
-    // their own line under the tile's name — mirrors _macros.html's
-    // set_meta_line. null when the set has neither.
-    function buildSetTileMeta(s) {
-      if (!s.studio && !(s.people && s.people.length)) return null;
-      var meta = document.createElement('span');
-      meta.className = 'set-meta-line';
-      if (s.studio) {
-        var studioSpan = document.createElement('span');
-        studioSpan.className = 'set-studio';
-        studioSpan.textContent = s.studio;
-        meta.appendChild(studioSpan);
-      }
-      (s.people || []).forEach(function (p) {
-        var tag = document.createElement('span');
-        tag.className = 'set-people-tag';
-        tag.textContent = '@' + p.name;
-        if (p.age != null) {
-          var ageSpan = document.createElement('span');
-          ageSpan.className = 'set-person-age' + (p.gender === 'male' ? ' gender-male' : p.gender === 'female' ? ' gender-female' : '');
-          ageSpan.textContent = Math.round(p.age);
-          tag.appendChild(ageSpan);
-        }
-        meta.appendChild(tag);
-      });
-      return meta;
-    }
-
-    // A photo tile that, when clicked, opens the FULL result set as the photo
-    // viewer's watch queue starting at this photo (not just the previewed tiles).
-    function photoTile(m, semantic) {
-      var tile = makeTile('/photo/' + m.id, '/thumb/' + m.id, m.filename, m.title || m.filename);
-      tile.dataset.fileId = m.id;
-      var link = tile.querySelector('.card-img-link');
-      if (link) link.addEventListener('click', function (e) {
-        e.preventDefault();
-        if (semantic) openSemanticAsQueue(m.id); else openResultsAsQueue(m.id);
-      });
-      return tile;
-    }
-
-    function photoSection(label, list) {
-      if (!list || !list.length) return;
-      var sec = section(label, list.length);
-      list.forEach(function (m) { sec.tiles.appendChild(photoTile(m)); });
-      gridEl.appendChild(sec.wrap);
-    }
-
-    function renderGrid(data) {
+    function showMessage(text) {
       gridEl.innerHTML = '';
-      var hasAny = (data.media || []).length || (data.sets || []).length || (data.people || []).length
-        || (data.tag_matches || []).length || (data.file_matches || []).length;
-      if (!hasAny) {
-        var empty = document.createElement('div');
-        empty.className = 'palette-empty';
-        empty.textContent = chips.length || fragmentText().trim() ? '— no results for this query —' : 'Type to search, or pick a filter…';
-        gridEl.appendChild(empty);
-        return;
-      }
-      if ((data.sets || []).length) {
-        var setSec = section('SETS', data.sets.length);
-        data.sets.forEach(function (s) {
-          setSec.tiles.appendChild(makeTile(
-            '/sets/' + s.id,
-            s.thumb_file_id != null ? '/thumb/' + s.thumb_file_id : '',
-            s.name, s.name, 'palette-tile-set', buildSetTileMeta(s)
-          ));
-        });
-        if (chips.length) {
-          var viewSetsLink = document.createElement('a');
-          viewSetsLink.className = 'sub palette-section-viewall';
-          viewSetsLink.style.marginLeft = '10px';
-          viewSetsLink.href = buildSetsFilterHref();
-          viewSetsLink.textContent = 'View as list →';
-          setSec.wrap.querySelector('.palette-section-title').appendChild(viewSetsLink);
-        }
-        gridEl.appendChild(setSec.wrap);
-      }
-      if ((data.people || []).length) {
-        var peopleSec = section('PEOPLE', data.people.length);
-        data.people.forEach(function (p) {
-          peopleSec.tiles.appendChild(makeTile(
-            '/person/' + encodeURIComponent(p.name),
-            p.face_id != null ? '/face-crop/manual:' + p.face_id : '',
-            p.name, p.name, 'palette-tile-person'
-          ));
-        });
-        gridEl.appendChild(peopleSec.wrap);
-      }
-      // Free-text matches, each in its own section; applied-filter photos last.
-      photoSection('TAGS', data.tag_matches);
-      photoSection('FILES', data.file_matches);
-      photoSection('PHOTOS', data.media);
-    }
-
-    // Open the full result set (chips + free text, in the current sort order) as
-    // the photo viewer's watch queue, starting at `startId` (or the first result).
-    // Replaces the old "view all on /search" — results are browsed as a queue.
-    function openSemanticAsQueue(startId) {
-      var q = input.value.trim();
-      if (!q) return;
-      fetch('/api/search/siglip-text?limit=200&q=' + encodeURIComponent(q))
-        .then(function (r) { if (!r.ok) throw new Error('semantic search ' + r.status); return r.json(); })
-        .then(function (data) {
-          var ids = (data.results || []).map(function (x) { return x.file_id; });
-          if (!ids.length) { showToast('No results to open.'); return; }
-          var cursor = startId != null ? ids.indexOf(startId) : 0;
-          if (cursor < 0) { ids.unshift(startId); cursor = 0; }
-          sessionStorage.setItem('photoQueue', JSON.stringify({ ids: ids, cursor: cursor, label: 'Semantic: ' + q }));
-          window.openPhoto(ids[cursor]);
-        })
-        .catch(function (err) { showToast('Failed to open results: ' + err.message); });
-    }
-
-    function openResultsAsQueue(startId) {
-      if (semanticMode) { openSemanticAsQueue(startId); return; }
-      var q = fragmentText().trim();
-      fetch('/api/search-ids', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          q: q, chips: chips,
-          sort: sortSpec ? sortSpec.field : '',
-          order: sortSpec ? sortSpec.dir : 'desc',
-        }),
-      })
-        .then(function (r) { if (!r.ok) throw new Error('search-ids ' + r.status); return r.json(); })
-        .then(function (data) {
-          var ids = data.ids || [];
-          if (!ids.length) { showToast('No results to open.'); return; }
-          var cursor = startId != null ? ids.indexOf(startId) : 0;
-          if (cursor < 0) cursor = 0;
-          var label = chips.map(function (c) { return c.type + ':' + c.value; }).join(' + ') || (q || 'search');
-          sessionStorage.setItem('photoQueue', JSON.stringify({ ids: ids, cursor: cursor, label: 'Search: ' + label }));
-          window.openPhoto(ids[cursor]);  // swipe feed on mobile, /photo editor on desktop
-        })
-        .catch(function (err) { showToast('Failed to open results: ' + err.message); });
-    }
-
-    // Chip-encoded href targeting /sets' own f= filtering (alongside its
-    // favorite/studio filters) — used by the palette's "View as list" link under
-    // SETS (the only place a chip combination still resolves to a list page).
-    function buildSetsFilterHref() {
-      var parts = chips.map(function (c) { return 'f=' + encodeURIComponent(c.type + ':' + c.value); });
-      return '/sets?' + parts.join('&');
-    }
-
-    /* Instant, offline, client-side suggestion ranking — no network call. Uses
-       the same subsequence fuzzy matcher as openEntitySearchModal (fuzzyScore,
-       above). Empty fragment shows the top candidates by their own global
-       count (a quick browse/entry point); a typed fragment fuzzy-filters and
-       sorts by match quality. Counts shown are each candidate's own total —
-       not intersected with the currently active chips, which would need the
-       server; the grid (updateGrid) is the actual live combined result. */
-    function computeSuggestions() {
-      var fragment = fragmentText().trim();
-      var activeKeys = {};
-      chips.forEach(function (c) { activeKeys[c.type + ':' + c.value] = true; });
-      var pool = (paletteCandidates || []).filter(function (c) {
-        return !activeKeys[c.type + ':' + c.value];
-      });
-      // Group by type, fuzzy-filter within each (or top-by-count when the
-      // fragment is empty), take the top few per group, and emit in TYPE_ORDER
-      // so renderSuggestions can print a header per contiguous group.
-      var byType = {};
-      pool.forEach(function (c) {
-        var score;
-        if (!fragment) {
-          score = -c.count;   // ascending sort → highest count first
-        } else {
-          score = fuzzyScore(fragment, c.label);
-          if (score === null) return;
-        }
-        (byType[c.type] = byType[c.type] || []).push({ item: c, score: score });
-      });
-      var out = [];
-      TYPE_ORDER.forEach(function (t) {
-        var arr = byType[t];
-        if (!arr) return;
-        arr.sort(function (a, b) { return a.score - b.score; });
-        arr.slice(0, 6).forEach(function (s) { out.push(s.item); });
-      });
-      return out;
-    }
-
-    function updateSuggestions() {
-      suggestions = paletteCandidates === null ? [] : computeSuggestions();
-      highlighted = 0;
-      renderChips();
-      renderSuggestions();
-    }
-
-    function showGridMessage(text) {
-      gridEl.innerHTML = '';
+      current.tilesEl = null;
       var el = document.createElement('div');
       el.className = 'palette-empty';
       el.textContent = text;
       gridEl.appendChild(el);
     }
 
-    // Semantic (SigLIP 2 text -> image) search: same grid look, same requestSeq guard.
-    function updateSemanticGrid() {
-      var seq = ++requestSeq;
+    function setNotice(text) {
+      noticeEl.textContent = text || '';
+      noticeEl.style.display = text ? '' : 'none';
+    }
+
+    function chip(label, extraClass, negated) {
+      var el = document.createElement('span');
+      el.className = 'palette-chip ' + extraClass + (negated ? ' palette-chip-neg' : '');
+      el.textContent = (negated ? 'not ' : '') + label;
+      chipsEl.appendChild(el);
+    }
+
+    // Chips show what the server understood: resolved names (canonical spelling),
+    // plus the free-text part as a semantic chip.
+    function renderInterpretation(interp) {
+      chipsEl.innerHTML = '';
+      var resolved = interp.resolved || {};
+      Object.keys(KIND_PREFIX).forEach(function (kind) {
+        (resolved[kind] || []).forEach(function (r) {
+          chip(KIND_PREFIX[kind] + r.name, KIND_CHIP[kind], !!r.negated);
+        });
+      });
+      var parsed = interp.query || {};
+      if (parsed.semantic_positive) chip('✨ ' + parsed.semantic_positive, 'palette-chip-semantic', false);
+      if (parsed.semantic_negative) chip('✨ ' + parsed.semantic_negative, 'palette-chip-semantic', true);
+    }
+
+    // Names that matched nothing. An unmatched include yields no results; an
+    // unmatched negation is simply ignored.
+    function unresolvedNotice(interp) {
+      var unresolved = interp.unresolved || {};
+      var names = [];
+      Object.keys(KIND_PREFIX).forEach(function (kind) {
+        (unresolved[kind] || []).forEach(function (n) { names.push(KIND_PREFIX[kind] + n); });
+      });
+      if (!names.length) return '';
+      return 'No match for ' + names.join(', ') + ' (an unmatched include returns nothing; an unmatched not is ignored).';
+    }
+
+    function photoTile(m) {
+      var tile = document.createElement('div');
+      tile.className = 'card palette-tile';
+      tile.dataset.fileId = m.id;
+      var link = document.createElement('a');
+      link.className = 'card-img-link';
+      link.href = '/photo/' + m.id;
+      var img = document.createElement('img');
+      img.loading = 'lazy';
+      img.src = '/thumb/' + m.id;
+      img.alt = m.filename || '';
+      link.appendChild(img);
+      link.addEventListener('click', function (e) {
+        // Open the viewer on the whole loaded result list as its queue. stopPropagation
+        // keeps the page-wide queue handler from overwriting this queue.
+        e.preventDefault();
+        e.stopPropagation();
+        openQueueAt(m.id);
+      });
+      var name = document.createElement('span');
+      name.className = 'palette-tile-name';
+      name.textContent = m.title || m.filename || ('#' + m.id);
+      tile.appendChild(link);
+      tile.appendChild(name);
+      if (m.score != null) {
+        var badge = document.createElement('span');
+        badge.className = 'score-badge';
+        badge.textContent = Number(m.score).toFixed(3);
+        tile.appendChild(badge);
+      }
+      return tile;
+    }
+
+    function openQueueAt(startId) {
+      var ids = current.ids.slice();
+      var cursor = ids.indexOf(startId);
+      if (cursor < 0) cursor = 0;
+      sessionStorage.setItem('photoQueue', JSON.stringify({
+        ids: ids, cursor: cursor, label: 'Search: ' + current.q,
+      }));
+      window.openPhoto(ids[cursor]);
+    }
+
+    function countText(data) {
+      var shown = current.ids.length;
+      var text = shown + (current.hasMore ? '+' : '') + ' RESULTS';
+      if (data && data.total_candidates != null) text += ' OF ' + data.total_candidates;
+      return text;
+    }
+
+    function errorText(r, d) {
+      var detail = d && d.detail;
+      if (detail && typeof detail !== 'string') detail = JSON.stringify(detail);
+      return detail || ('HTTP ' + r.status);
+    }
+
+    // Start a new search (append = false) or fetch the next page (append = true).
+    function runSearch(append) {
       var q = input.value.trim();
-      lastSemanticQuery = q;
-      viewAllEl.style.display = 'none';
+      var seq = ++requestSeq;
+      if (!append) {
+        current = { q: q, nextOffset: 0, hasMore: false, ids: [], tilesEl: null };
+      }
+      moreBtn.style.display = 'none';
       if (!q) {
+        chipsEl.innerHTML = '';
+        setNotice('');
         countEl.textContent = '';
-        showGridMessage('Type a description to search by meaning\u2026');
+        showMessage('Type to search: @person #tag category:x set:x, not / - to exclude, or describe the photo.');
         return;
       }
-      fetch('/api/search/siglip-text?limit=60&q=' + encodeURIComponent(q))
+      fetch('/api/search/unified', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ q: q, limit: PAGE, offset: current.nextOffset }),
+      })
         .then(function (r) {
           return r.json().catch(function () { return {}; }).then(function (d) {
-            if (!r.ok) throw new Error(d && d.detail ? (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)) : ('HTTP ' + r.status));
+            if (!r.ok) throw new Error(errorText(r, d));
             return d;
           });
         })
         .then(function (data) {
-          if (seq !== requestSeq) return;
-          if (data.no_embedding) {
-            countEl.textContent = '';
-            showGridMessage(data.message || 'No SigLIP 2 embeddings yet \u2014 run "Index SigLIP 2 + DINOv2" on /bulk.');
-            return;
-          }
-          var cards = data.cards || [];
-          gridEl.innerHTML = '';
-          if (!cards.length) {
-            countEl.textContent = '0 RESULTS';
-            showGridMessage('\u2014 no results for this query \u2014');
-            return;
-          }
-          var sec = section('SEMANTIC', cards.length);
-          cards.forEach(function (m) {
-            var tile = photoTile(m, true);
-            if (m.score != null) {
-              var badge = document.createElement('span');
-              badge.className = 'score-badge';
-              badge.textContent = Number(m.score).toFixed(3);
-              tile.appendChild(badge);
-            }
-            sec.tiles.appendChild(tile);
-          });
-          gridEl.appendChild(sec.wrap);
-          countEl.textContent = cards.length + ' RESULTS';
-          viewAllEl.style.display = '';
-          viewAllEl.textContent = 'Browse results \u2192';
-        })
-        .catch(function (err) {
-          if (seq !== requestSeq) return;
-          console.error('semantic palette query failed:', err);
-          countEl.textContent = '';
-          showGridMessage('Semantic search failed: ' + (err && err.message ? err.message : err));
-        });
-    }
-
-    function updateGrid() {
-      if (semanticMode) { updateSemanticGrid(); return; }
-      var seq = ++requestSeq;
-      var q = fragmentText().trim();
-      fetch('/api/search-palette', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          q: q, chips: chips,
-          sort: sortSpec ? sortSpec.field : '',
-          order: sortSpec ? sortSpec.dir : 'desc',
-        }),
-      })
-        .then(function (r) {
-          if (!r.ok) {
-            return r.text().then(function (body) {
-              throw new Error('search-palette ' + r.status + ': ' + body);
-            });
-          }
-          return r.json();
-        })
-        .then(function (data) {
           if (seq !== requestSeq) return; // a newer request already landed
-          renderGrid(data);
-          countEl.textContent = data.total_count + ' RESULTS';
-          if (data.total_count > 0) {
-            viewAllEl.style.display = '';
-            viewAllEl.textContent = 'Browse ' + data.total_count + ' result' + (data.total_count === 1 ? '' : 's') + ' →';
-          } else {
-            viewAllEl.style.display = 'none';
+          var interp = data.interpretation || {};
+          renderInterpretation(interp);
+          var notes = [unresolvedNotice(interp), data.no_embedding ? (data.message || '') : ''];
+          setNotice(notes.filter(Boolean).join(' '));
+
+          var cards = data.cards || [];
+          if (!append || !current.tilesEl) {
+            gridEl.innerHTML = '';
+            current.tilesEl = document.createElement('div');
+            current.tilesEl.className = 'palette-tiles';
+            gridEl.appendChild(current.tilesEl);
           }
+          (data.results || []).forEach(function (x) { current.ids.push(x.file_id); });
+          cards.forEach(function (m) { current.tilesEl.appendChild(photoTile(m)); });
+
+          current.nextOffset = (data.offset || 0) + (data.results || []).length;
+          current.hasMore = !!data.has_more;
+          countEl.textContent = countText(data);
+          if (!current.ids.length) {
+            showMessage(data.message && data.no_embedding ? '— no results —' : '— no results for this query —');
+          }
+          moreBtn.style.display = current.hasMore ? '' : 'none';
         })
         .catch(function (err) {
           if (seq !== requestSeq) return;
-          console.error('search palette grid query failed:', err);
-          gridEl.innerHTML = '';
-          var errEl = document.createElement('div');
-          errEl.className = 'palette-empty';
-          errEl.textContent = 'search error — see browser console for details';
-          gridEl.appendChild(errEl);
+          console.error('unified search failed:', err);
+          countEl.textContent = '';
+          setNotice('');
+          showMessage('Search failed: ' + (err && err.message ? err.message : err));
         });
     }
 
-    function commitHighlighted() {
-      var s = suggestions[Math.min(highlighted, suggestions.length - 1)];
-      if (!s) return;
-      chips.push({ type: s.type, value: s.value });
-      input.value = leftoverText();
-      input.focus();
-      var len = input.value.length;
-      input.setSelectionRange(len, len);
-      updateSuggestions();
-      updateGrid();
-    }
-
-    var gridDebounceTimer = null;
     input.addEventListener('input', function () {
-      if (semanticMode) {
-        clearTimeout(gridDebounceTimer);
-        gridDebounceTimer = setTimeout(updateGrid, 250);
-        return;
-      }
-      // A "field:asc|desc" token anywhere in the box is pulled out into the sort
-      // chip and disappears from the input.
-      var parsed = parseSortToken(input.value);
-      if (parsed.sort) {
-        input.value = parsed.clean;
-        sortSpec = parsed.sort;
-      }
-      updateSuggestions(); // instant, pure in-memory work; also re-renders chips (incl. sort)
-      clearTimeout(gridDebounceTimer);
-      gridDebounceTimer = setTimeout(updateGrid, 150);
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(function () { runSearch(false); }, 300);
     });
-
-    if (viewAllEl) {
-      viewAllEl.addEventListener('click', function (e) {
-        e.preventDefault();
-        if (semanticMode) {
-          var sq = input.value.trim();
-          if (sq) window.location.href = '/semantic?q=' + encodeURIComponent(sq);
-          return;
-        }
-        openResultsAsQueue(null);
-      });
-    }
-
-    if (modeBtn) {
-      modeBtn.addEventListener('click', function () { setMode(!semanticMode); input.focus(); });
-    }
-
-    // "📍 Has location" toggles a `location:any` chip — the sentinel the backend
-    // reads as "has any location metadata" (see the location facet in web.py).
-    // Same chip-add code path as a suggestion click, just with a fixed value.
-    var hasLocBtn = document.getElementById('palette-hasloc-btn');
-    if (hasLocBtn) {
-      hasLocBtn.addEventListener('click', function () {
-        var idx = -1;
-        chips.forEach(function (c, i) { if (c.type === 'location' && c.value === 'any') idx = i; });
-        if (idx === -1) chips.push({ type: 'location', value: 'any' });
-        else chips.splice(idx, 1);
-        updateSuggestions();
-        updateGrid();
-      });
-    }
-
-    // paletteCandidates may still be loading the first time the palette opens
-    // (a handful of small GETs, normally done well before that) — refresh
-    // suggestions once they land so an early keystroke isn't stuck empty.
-    paletteCandidatesPromise.then(function () {
-      if (overlay.style.display === 'flex') updateSuggestions();
-    });
-
     input.addEventListener('keydown', function (e) {
-      if (e.key === 'Tab') {
-        e.preventDefault();   // keep focus in the box; Tab toggles tags <-> semantic
-        setMode(!semanticMode);
-        return;
-      }
-      if (semanticMode) {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          clearTimeout(gridDebounceTimer);
-          if (input.value.trim()) window.location.href = '/semantic?q=' + encodeURIComponent(input.value.trim());
-        } else if (e.key === 'Escape') {
-          e.preventDefault();
-          close();
-        }
-        return;
-      }
-      if (e.key === 'ArrowDown') {
+      if (e.key === 'Enter') {
         e.preventDefault();
-        highlighted = Math.min(highlighted + 1, Math.max(0, suggestions.length - 1));
-        renderSuggestions();
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        highlighted = Math.max(highlighted - 1, 0);
-        renderSuggestions();
-      } else if (e.key === 'Enter') {
-        e.preventDefault();
-        // Enter applies the highlighted filter suggestion when there is one;
-        // otherwise it opens the current results as a queue.
-        if (suggestions.length) commitHighlighted();
-        else openResultsAsQueue(null);
-      } else if (e.key === 'Backspace' && input.value === '') {
-        // Peel off the sort chip first, then the most-recent filter chip.
-        if (sortSpec) {
-          e.preventDefault();
-          sortSpec = null;
-          renderChips();
-          updateGrid();
-        } else if (chips.length) {
-          e.preventDefault();
-          chips.pop();
-          updateSuggestions();
-          updateGrid();
-        }
+        clearTimeout(debounceTimer);
+        runSearch(false);
       } else if (e.key === 'Escape') {
         e.preventDefault();
         close();
       }
+    });
+    moreBtn.addEventListener('click', function () {
+      if (current.hasMore) runSearch(true);
     });
 
     overlay.addEventListener('click', function (e) {
@@ -2652,12 +2189,6 @@
 
     var navSearchBtn = document.getElementById('nav-search-btn');
     if (navSearchBtn) navSearchBtn.addEventListener('click', open);
-    if (navInput) {
-      navInput.addEventListener('focus', function (e) {
-        e.target.blur();
-        open();
-      });
-    }
     document.addEventListener('keydown', function (e) {
       if (photoGridOpen) return;
       if (e.key !== '/') return;

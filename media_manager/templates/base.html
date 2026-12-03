@@ -63,28 +63,21 @@
 </div>
 
 <div class="palette-overlay" id="palette-overlay" style="display:none;">
-  <div class="palette-box" id="palette-box">
+  <div class="palette-box" id="palette-box" role="dialog" aria-label="Search">
     <div class="palette-input-row">
       <span class="palette-caret">&gt;</span>
-      <input type="text" id="palette-input" class="palette-in" autocomplete="off"
-             placeholder="search tags &amp; filenames · sort e.g. age:asc, date:desc · click filters at left">
-      <button type="button" id="palette-mode-btn" class="palette-mode-btn" title="Switch between tag search and semantic (SigLIP 2) search — Tab"
-              aria-pressed="false">Aa tags</button>
+      <input type="search" id="palette-input" class="palette-in" autocomplete="off" autocapitalize="off"
+             spellcheck="false" enterkeyhint="search"
+             placeholder="@person #tag category:x set:x not… · or describe the photo"
+             aria-label="Search photos">
       <span class="palette-count" id="palette-count"></span>
     </div>
-    <div class="palette-body">
-      <div class="palette-left">
-        <div class="palette-applied" id="palette-applied"></div>
-        <div class="palette-semantic-note" id="palette-semantic-note" style="display:none;">Semantic mode: describe the image in words. Chips, filters and sorting only apply to tag search.</div>
-        <div class="palette-suggestions" id="palette-suggestions"></div>
-      </div>
-      <div class="palette-grid" id="palette-grid"></div>
-    </div>
+    <div class="palette-applied" id="palette-applied"></div>
+    <div class="palette-notice" id="palette-notice" style="display:none;"></div>
+    <div class="palette-grid" id="palette-grid"></div>
     <div class="palette-footer">
-      <a href="#" id="palette-viewall" class="sub" style="display:none;">Browse results →</a>
-      <button type="button" id="palette-hasloc-btn" class="sub" style="background:none;border:none;cursor:pointer;padding:0;"
-              title="Filter to photos that have location metadata">📍 Has location</button>
-      <span class="sub palette-hint">Tab switch tags/semantic · ↑↓ select · Enter apply filter / open results · Esc close</span>
+      <button type="button" id="palette-more-btn" class="btn-similar" style="display:none;">Load more →</button>
+      <span class="sub palette-hint">@person · #tag · category:x · set:"x y" · not / - excludes · other words describe the photo · Enter search · Esc close</span>
     </div>
   </div>
 </div>
