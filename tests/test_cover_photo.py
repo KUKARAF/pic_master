@@ -79,6 +79,42 @@ def test_default_fallback_is_smallest_id_when_none_given(tmp_path):
     assert cover_photo.pick_cover(db, [b, a]) == min(a, b)
 
 
+def test_collage_category_member_overrides_dino_pick(tmp_path):
+    """A member categorized 'Collage' always wins as cover, even when the
+    DINOv2-central pick would have chosen someone else."""
+    app, db, manual = _make_app(tmp_path)
+    a = _add(db, 'a', _vec(e1=1))[0]
+    b = _add(db, 'b', _vec(e1=0.99, e2=0.1411))[0]
+    collage_id, collage_cs = _add(db, 'collage', _vec(e3=1))  # DINO-outlier, but categorized
+    db.conn.commit()
+
+    cat_id = manual.create_category('Collage')
+    manual.add_file_category(collage_cs, cat_id)
+
+    rows = db.get_files_by_ids([a, b, collage_id])
+    override = cover_photo.cover_override_checksums(manual)
+    assert override == {collage_cs}
+
+    result = cover_photo.pick_cover(
+        db, [a, b, collage_id],
+        member_checksums=[r['checksum'] for r in rows],
+        override_checksums=override)
+    assert result == collage_id
+
+
+def test_no_collage_category_falls_back_to_dino_pick(tmp_path):
+    app, db, manual = _make_app(tmp_path)
+    a = _add(db, 'a', _vec(e1=1))[0]
+    b = _add(db, 'b', _vec(e1=0.99, e2=0.1411))[0]
+    db.conn.commit()
+    # No 'Collage' category exists at all -- cover_override_checksums must not
+    # blow up, just return empty, and pick_cover falls through to DINOv2.
+    override = cover_photo.cover_override_checksums(manual)
+    assert override == set()
+    result = cover_photo.pick_cover(db, [a, b], override_checksums=override)
+    assert result in (a, b)
+
+
 def test_sets_api_serves_central_thumbnail(tmp_path):
     """End-to-end: /api/sets' thumb_id for a 3-member set is the DINOv2-central
     member, not simply the first one added to the set."""

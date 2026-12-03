@@ -1652,6 +1652,7 @@ def create_app(data_root: str) -> FastAPI:
 
         favorite_sets = manual.list_sets(favorite_only=True)
         if favorite_sets:
+            collage_checksums = cover_photo.cover_override_checksums(manual)
             sampled = random.sample(favorite_sets, min(limit, len(favorite_sets)))
             set_dicts = []
             for r in sampled:
@@ -1661,7 +1662,9 @@ def create_app(data_root: str) -> FastAPI:
                     thumb_rows = db.get_files_by_checksums(member_checksums)
                     if thumb_rows:
                         thumb_id = cover_photo.pick_cover(
-                            db, [row['id'] for row in thumb_rows], fallback_id=thumb_rows[0]['id'])
+                            db, [row['id'] for row in thumb_rows],
+                            member_checksums=[row['checksum'] for row in thumb_rows],
+                            override_checksums=collage_checksums, fallback_id=thumb_rows[0]['id'])
                 set_dicts.append({
                     'id': r['id'], 'name': r['name'], 'studio': r['studio'],
                     'image_count': r['image_count'], 'favorite': True, 'thumb_id': thumb_id,
@@ -2245,11 +2248,16 @@ def create_app(data_root: str) -> FastAPI:
         sets = manual.list_sets()
         if not sets:
             return []
+        collage_checksums = cover_photo.cover_override_checksums(manual)
         cards = []
         for s in random.sample(sets, min(limit, len(sets))):
             member_cs = manual.get_files_by_set(s['id'])
             rows = db.get_files_by_checksums(member_cs) if member_cs else []
-            thumb_id = cover_photo.pick_cover(db, [r['id'] for r in rows], fallback_id=rows[0]['id']) if rows else None
+            thumb_id = (cover_photo.pick_cover(db, [r['id'] for r in rows],
+                                               member_checksums=[r['checksum'] for r in rows],
+                                               override_checksums=collage_checksums,
+                                               fallback_id=rows[0]['id'])
+                       if rows else None)
             cards.append({'id': s['id'], 'name': s['name'], 'image_count': s['image_count'],
                           'favorite': s['favorite'], 'thumb_id': thumb_id})
         return cards
@@ -2620,6 +2628,7 @@ def create_app(data_root: str) -> FastAPI:
         disk_children = (file_inventory.subfolder_media_paths(conn, rel)
                          if inv_at is not None else {})
         live_dir_set = set(live_dirs)
+        collage_checksums = cover_photo.cover_override_checksums(manual)
         folders = []
         for name in sorted(live_dir_set | set(child_tracked), key=lambda n: (n.lower(), n)):
             c = dict.fromkeys(FM_COUNT_KEYS, 0)
@@ -2644,8 +2653,12 @@ def create_app(data_root: str) -> FastAPI:
             # capped so one huge folder can't turn a listing into an unbounded scan.
             # Same "always show something, prefer the central one" convention as
             # sets/categories; None only for an empty folder (files.html's emoji then).
-            member_ids = [row['file_id'] for row in ctracked.values() if not row['hidden']][:500]
-            cover_id = cover_photo.pick_cover(db, member_ids, fallback_id=member_ids[0]) if member_ids else None
+            members = [(row['file_id'], row['checksum']) for row in ctracked.values() if not row['hidden']][:500]
+            cover_id = (cover_photo.pick_cover(db, [m[0] for m in members],
+                                               member_checksums=[m[1] for m in members],
+                                               override_checksums=collage_checksums,
+                                               fallback_id=members[0][0])
+                       if members else None)
             folders.append({'name': name, 'path': _join(name), 'counts': c,
                             'total': sum(c.values()), 'cover_id': cover_id,
                             'system': not rel and name in file_inventory.SYSTEM_DIRS})
@@ -8740,10 +8753,14 @@ def create_app(data_root: str) -> FastAPI:
                     if len(agg['checksums']) < 200:  # cap: this endpoint runs per keystroke
                         agg['checksums'].append(cs)
             sets_result = sorted(set_agg.values(), key=lambda s: s['count'], reverse=True)[:6]
+            collage_checksums = cover_photo.cover_override_checksums(manual)
             for s in sets_result:
                 thumb_rows = db.get_files_by_checksums(s.pop('checksums'))
-                s['thumb_file_id'] = (cover_photo.pick_cover(db, [row['id'] for row in thumb_rows],
-                                                             fallback_id=thumb_rows[0]['id'])
+                s['thumb_file_id'] = (cover_photo.pick_cover(
+                                          db, [row['id'] for row in thumb_rows],
+                                          member_checksums=[row['checksum'] for row in thumb_rows],
+                                          override_checksums=collage_checksums,
+                                          fallback_id=thumb_rows[0]['id'])
                                       if thumb_rows else None)
             _attach_set_people([sets_result])
 
@@ -8871,11 +8888,14 @@ def create_app(data_root: str) -> FastAPI:
             member_rows_by_checksum = {row['checksum']: row
                                        for row in db.get_files_by_checksums(list(all_member_checksums))}
 
+        collage_checksums = cover_photo.cover_override_checksums(manual)
         sets = []
         for r in filtered_rows:
             checksums_here = set_checksums_map.get(r['id']) or set()
             member_rows = [member_rows_by_checksum[cs] for cs in checksums_here if cs in member_rows_by_checksum]
             thumb_id = (cover_photo.pick_cover(db, [row['id'] for row in member_rows],
+                                               member_checksums=[row['checksum'] for row in member_rows],
+                                               override_checksums=collage_checksums,
                                                fallback_id=member_rows[0]['id'])
                        if member_rows else None)
             sets.append({
@@ -9399,10 +9419,12 @@ def create_app(data_root: str) -> FastAPI:
         if not candidates:
             return []
 
+        collage_checksums = cover_photo.cover_override_checksums(manual)
         scored = []
         for set_row in candidates:
             member_checksums = manual.get_files_by_set(set_row['id'], limit=1000)
-            member_ids = [r['id'] for r in db.get_files_by_checksums(member_checksums)]
+            member_rows = db.get_files_by_checksums(member_checksums)
+            member_ids = [r['id'] for r in member_rows]
             member_embeddings = db.get_space_embeddings_for_files(model, member_ids)
             if not member_embeddings:
                 continue
@@ -9415,7 +9437,11 @@ def create_app(data_root: str) -> FastAPI:
             score = float(centroid.dot(query_emb))
             # Representative thumbnail: most DINOv2-central member, independent
             # of which space `model` scored this candidate in.
-            thumb_id = cover_photo.pick_cover(db, member_ids, fallback_id=member_ids[0]) if member_ids else None
+            thumb_id = (cover_photo.pick_cover(db, member_ids,
+                                               member_checksums=[r['checksum'] for r in member_rows],
+                                               override_checksums=collage_checksums,
+                                               fallback_id=member_ids[0])
+                       if member_ids else None)
             scored.append((set_row, score, thumb_id))
 
         scored.sort(key=lambda item: item[1], reverse=True)
@@ -9890,9 +9916,12 @@ def create_app(data_root: str) -> FastAPI:
             all_checksums.update(cks)
         rows_by_checksum = ({row['checksum']: row for row in db.get_files_by_checksums(list(all_checksums))}
                             if all_checksums else {})
+        collage_checksums = cover_photo.cover_override_checksums(manual)
         for s in sets:
             member_rows = [rows_by_checksum[cs] for cs in set_checksums_map.get(s['id'], ()) if cs in rows_by_checksum]
             s['thumb_id'] = (cover_photo.pick_cover(db, [row['id'] for row in member_rows],
+                                                    member_checksums=[row['checksum'] for row in member_rows],
+                                                    override_checksums=collage_checksums,
                                                     fallback_id=member_rows[0]['id'])
                             if member_rows else None)
         if light:
@@ -10128,11 +10157,14 @@ def create_app(data_root: str) -> FastAPI:
         rows_by_checksum = ({row['checksum']: row for row in db.get_files_by_checksums(list(all_checksums))}
                             if all_checksums else {})
 
+        collage_checksums = cover_photo.cover_override_checksums(manual)
         categories = []
         for r in manual.list_categories():
             member_rows = [rows_by_checksum[cs] for cs in category_checksums_map.get(r['id'], ())
                            if cs in rows_by_checksum]
             thumb_id = (cover_photo.pick_cover(db, [row['id'] for row in member_rows],
+                                               member_checksums=[row['checksum'] for row in member_rows],
+                                               override_checksums=collage_checksums,
                                                fallback_id=member_rows[0]['id'])
                        if member_rows else None)
             categories.append({
