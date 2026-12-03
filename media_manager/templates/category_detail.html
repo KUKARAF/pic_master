@@ -28,11 +28,22 @@
 {{ macros.group_sets_toggle('category') }}
 
 {% if files %}
-<div class="grid" data-queue-source="Category: {{ category.name }}">
+{% if grouped_files %}{{ macros.grid_group_sets_toggle('category') }}{% endif %}
+<style>.grid[hidden]{display:none !important;}</style>
+<div class="grid" id="results-grid" data-queue-source="Category: {{ category.name }}"{% if grouped_files %} hidden{% endif %}>
   {% for f in files %}
   {{ macros.card(f) }}
   {% endfor %}
 </div>
+{% if grouped_files %}
+{# Category 'Group sets': same photos, set members collapsed into set cards. Both grids are
+   rendered (grouped visible while the box is ticked); the checkbox shows one and hides the other. #}
+<div class="grid" id="results-grid-grouped" data-queue-source="Category: {{ category.name }}">
+  {% for f in grouped_files %}
+  {% if f.kind == 'set' %}{{ macros.grid_set_card(f, 'photo(s)') }}{% else %}{{ macros.card(f) }}{% endif %}
+  {% endfor %}
+</div>
+{% endif %}
 {% else %}
 <div class="empty-state">
   <div class="icon">🏷️</div>
@@ -133,6 +144,19 @@
   const groupCtl = window.wireGroupSetsToggle({ prefix: 'category', kind: 'category',
     onChange: function() { if (stack) stack.reset(); } });
   const setOps = window.swipeSetCardOps('category', function() { return categoryId; });
+
+  // Photo grid 'Group sets' (display only; separate from the swipe box above). The grid
+  // has no selection, so only the visible rendering matters. Shows one grid, hides the other.
+  const gridCtl = window.wireGridGroupSets({ prefix: 'category', kind: 'category',
+    onChange: function(on) { applyGridView(on); } });
+  function applyGridView(on) {
+    const plain = document.getElementById('results-grid');
+    const grouped = document.getElementById('results-grid-grouped');
+    if (!plain || !grouped) return;
+    grouped.hidden = !on;
+    plain.hidden = !!on;
+  }
+  applyGridView(gridCtl.enabled());
 
   const stack = window.initSwipeStack({
     stackElId: 'category-swipe-stack',

@@ -10894,9 +10894,17 @@ def create_app(data_root: str) -> FastAPI:
         files = _enrich_rows(rows)
         if sort == 'age':
             files = _sort_cards_by_age(files, order)
+        # Category grid 'Group sets' (display only): not paginated, so the whole ordered list
+        # is grouped. Both renderings are sent; the checkbox flips between them client-side.
+        grouped_files = None
+        if files:
+            collapsed = _collapse_grid_cards(files)
+            if any(c.get('kind') == 'set' for c in collapsed):
+                grouped_files = collapsed
         return templates.TemplateResponse(request, 'category_detail.html', {
             'category': dict(cat),
             'files': files,
+            'grouped_files': grouped_files,
             'all_tags': all_tags,
             'all_categories': all_categories,
             'sort': sort,
@@ -11041,10 +11049,18 @@ def create_app(data_root: str) -> FastAPI:
         files = _enrich_rows(rows)
         if sort == 'age':
             files = _sort_cards_by_age(files, order)
+        # Location grid 'Group sets' (display only): not paginated, so the whole ordered list
+        # is grouped. Both renderings are sent; the checkbox flips between them client-side.
+        grouped_files = None
+        if files:
+            collapsed = _collapse_grid_cards(files)
+            if any(c.get('kind') == 'set' for c in collapsed):
+                grouped_files = collapsed
         return templates.TemplateResponse(request, 'location_detail.html', {
             'location': {'id': loc['id'], 'name': loc['name'],
                          'gps_lat': loc['gps_lat'], 'gps_lon': loc['gps_lon']},
             'files': files,
+            'grouped_files': grouped_files,
             'all_tags': manual.list_all_tags(),
             'all_categories': _all_categories_for_nav(),
             'location_suggest_threshold': LOCATION_SUGGEST_THRESHOLD,

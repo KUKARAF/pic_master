@@ -39,11 +39,22 @@
 </div>
 
 {% if files %}
-<div class="grid" data-queue-source="Location: {{ location.name }}">
+{% if grouped_files %}{{ macros.grid_group_sets_toggle('location') }}{% endif %}
+<style>.grid[hidden]{display:none !important;}</style>
+<div class="grid" id="results-grid" data-queue-source="Location: {{ location.name }}"{% if grouped_files %} hidden{% endif %}>
   {% for f in files %}
   {{ macros.card(f) }}
   {% endfor %}
 </div>
+{% if grouped_files %}
+{# Location 'Group sets': same photos, set members collapsed into set cards. Both grids are
+   rendered (grouped visible while the box is ticked); the checkbox shows one and hides the other. #}
+<div class="grid" id="results-grid-grouped" data-queue-source="Location: {{ location.name }}">
+  {% for f in grouped_files %}
+  {% if f.kind == 'set' %}{{ macros.grid_set_card(f, 'photo(s)') }}{% else %}{{ macros.card(f) }}{% endif %}
+  {% endfor %}
+</div>
+{% endif %}
 {% else %}
 <div class="empty-state">
   <div class="icon">📍</div>
@@ -269,6 +280,23 @@
         .catch(function(err) { msg.textContent = 'Failed: ' + err.message; });
     });
   }
+})();
+</script>
+
+<script>
+// Photo grid 'Group sets' (display only; separate from the swipe box). The member grid has
+// no selection, so only the visible rendering matters. Shows one grid, hides the other.
+(function () {
+  const gridCtl = window.wireGridGroupSets({ prefix: 'location', kind: 'location',
+    onChange: function(on) { applyGridView(on); } });
+  function applyGridView(on) {
+    const plain = document.getElementById('results-grid');
+    const grouped = document.getElementById('results-grid-grouped');
+    if (!plain || !grouped) return;
+    grouped.hidden = !on;
+    plain.hidden = !!on;
+  }
+  applyGridView(gridCtl.enabled());
 })();
 </script>
 
