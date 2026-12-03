@@ -48,6 +48,18 @@ def is_decode_error(exc):
     return isinstance(exc, _DECODE_ERRORS) and not is_infra_error(exc)
 
 
+def decode_failure_reason(exc):
+    """The per-file failure text when `exc` is a decode error, else None.
+
+    For the detect-faces / phash / embed call sites in web.py, which see per-image
+    exceptions from face_detector (its cv2.imread→PIL fallback re-raises PIL's own
+    decode error once both decoders have had their turn) and need to know whether
+    the row should be marked damaged (str(exc)) or merely logged and skipped
+    (None: our-side or unexpected failure, nothing is known about the bytes).
+    """
+    return str(exc) if is_decode_error(exc) else None
+
+
 def _classify(exc):
     """(healthy, message) for an exception raised while checking a file: False =
     decoder says broken, None = couldn't check (infra/unexpected; don't mark)."""
@@ -123,6 +135,19 @@ def find_broken(root_path, db_conn, data_root, max_workers=8, error_log=None):
     cur = db_conn.cursor()
     broken_count = 0
 
+    # files.broken_reason is being added by a concurrent migration (database.py's
+    # mark_broken grows an optional reason= kwarg). find_broken builds its UPDATE by
+    # raw SQL, so probe the table once here and shape the statement to whichever
+    # schema is live: with the column, the marker also carries the decode text;
+    # without it, the old statement keeps working exactly as before.
+    has_reason_col = any(row[1] == 'broken_reason' for row in cur.execute('PRAGMA table_info(files)'))
+    if has_reason_col:
+        mark_sql = ('UPDATE files SET broken=?, broken_reason=? '
+                    'WHERE id=(SELECT file_id FROM file_paths WHERE path=?)')
+    else:
+        mark_sql = ('UPDATE files SET broken=? '
+                    'WHERE id=(SELECT file_id FROM file_paths WHERE path=?)')
+
     with ThreadPoolExecutor(max_workers=max_workers) as exe:
         # submit all verifications
         futures = {exe.submit(checker, path): (path, checker) for path, checker in todo}
@@ -143,11 +168,16 @@ def find_broken(root_path, db_conn, data_root, max_workers=8, error_log=None):
                 # the content row (files), keyed by checksum; paths live in file_paths,
                 # so resolve this path to its file_id rather than filtering files by a
                 # `path` column it doesn't have.
-                cur.execute(
-                    'UPDATE files SET broken=? WHERE id=(SELECT file_id FROM file_paths WHERE path=?)',
-                    (now, rel_path))
+                cur.execute(mark_sql, (now, message, rel_path) if has_reason_col else (now, rel_path))
                 if cur.rowcount:      # row actually existed
                     broken_count += 1
+                elif message and error_log is not None:
+                    # The decoder says these bytes are bad, but no file row knows this
+                    # path — a file_paths row was dropped between the scan and this
+                    # update (the file is gone, moved, or a rescan is in flight). Say so
+                    # explicitly instead of logging only the raw decode message, which
+                    # reads as if the file had been marked.
+                    error_log.log(rel_path, f'decode failed but path not indexed — NOT marked damaged: {message}')
 
             if message and error_log is not None:
                 error_log.log(rel_path, message)

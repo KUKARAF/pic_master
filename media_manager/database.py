@@ -237,6 +237,17 @@ class Database(ThreadLocalDB):
         # /duplicates review and cached here. NULL = not probed yet / not a video.
         if 'duration' not in files_cols:
             cursor.execute('ALTER TABLE files ADD COLUMN duration REAL')
+        # broken_reason: WHY files.broken was set — the decoder's own message (the
+        # same text errors.log already received, see web.py _mark_decode_failure and
+        # the capture-frames / czkawka markers). Until now the *reason* lived only in
+        # .media/error.db keyed by path, which breaks the moment the path is moved,
+        # renamed or repointed to another copy — the flag's checksum-scoped owner
+        # never knew why it was flagged. NULL means either never marked, or marked
+        # before this column existed (old marks show no reason; the UI handles that).
+        # The keep-or-replace semantics live in mark_broken: re-marking without a
+        # reason keeps the old one, marking with a reason replaces it.
+        if 'broken_reason' not in files_cols:
+            cursor.execute('ALTER TABLE files ADD COLUMN broken_reason TEXT')
         # file_paths: every location this content has been seen at. One-to-many — this
         # is where duplicates (same checksum, multiple paths) live. last_seen_at is
         # bumped on every scan that still finds the path on disk, so a path whose
@@ -1172,18 +1183,24 @@ class Database(ThreadLocalDB):
         return cur.fetchall()
 
     def get_broken_files(self, limit=200):
-        """(id, path, checksum) for files flagged damaged (broken IS NOT NULL) — the
-        /browse/broken grid. Videos whose frames wouldn't decode (capture-frames job)
-        land here, most-recently-flagged first."""
+        """(id, path, checksum, broken_reason) for files flagged damaged (broken IS
+        NOT NULL) — the /browse/broken grid. Videos whose frames wouldn't decode
+        (capture-frames job) land here, most-recently-flagged first. broken_reason
+        is the decoder text captured at mark time (NULL for marks made before the
+        column existed) — the /trash Damaged cards and /api/broken surface it."""
         cur = self.conn.cursor()
-        cur.execute('SELECT id, path, checksum FROM files_with_path '
+        cur.execute('SELECT id, path, checksum, broken_reason FROM files_with_path '
                     'WHERE broken IS NOT NULL AND hidden = 0 ORDER BY broken DESC LIMIT ?', (limit,))
         return cur.fetchall()
 
     def clear_broken(self, paths):
+        """Un-flag content as damaged, by path. broken_reason goes with the flag:
+        a stale decode message left behind would outlive the very evidence that
+        produced it (the flag), and a later reasonless mark_broken would then show
+        it as current — a lie about which decode failed."""
         cur = self.conn.cursor()
         cur.executemany('''
-            UPDATE files SET broken = NULL
+            UPDATE files SET broken = NULL, broken_reason = NULL
             WHERE id = (SELECT file_id FROM file_paths WHERE path = ?)
         ''', [(p,) for p in paths])
         self.conn.commit()
@@ -1499,12 +1516,31 @@ class Database(ThreadLocalDB):
                        'WHERE file_id = ? AND frame_index = ?', (file_id, frame_index))
         return cursor.fetchone()
 
-    def mark_broken(self, file_id, when=None):
+    def mark_broken(self, file_id, when=None, reason=None):
         """Flag content as damaged (files.broken = unix ts). Same column broken_finder
-        uses; NULL means healthy. Cleared by clear_broken."""
+        uses; NULL means healthy. Cleared by clear_broken.
+
+        `reason` (optional, keyword — every existing call site and broken_finder's
+        path-keyed UPDATE keep working without it) is the decoder's own message for
+        WHY this happened, stored next to the flag so it survives a path move /
+        rename / re-point, unlike the same text in .media/error.db. COALESCE keeps
+        the previous reason when a call marks again without one (e.g. the recheck
+        job re-flagging a still-broken file it can't re-describe) — a bare re-mark
+        must not erase the one explanation we have; a mark WITH a reason replaces
+        it, because the new decode is the freshest evidence."""
         cursor = self.conn.cursor()
-        cursor.execute('UPDATE files SET broken = ? WHERE id = ?',
-                       (when if when is not None else int(time.time()), file_id))
+        cursor.execute('UPDATE files SET broken = ?, broken_reason = COALESCE(?, broken_reason) '
+                       'WHERE id = ?',
+                       (when if when is not None else int(time.time()), reason, file_id))
+        self.conn.commit()
+
+    def set_broken_reason(self, file_id, reason):
+        """Overwrite (or clear, with None) the why-text of an existing damaged flag
+        without touching files.broken or its timestamp — for a caller that already
+        knows the file is flagged and only has fresher evidence, e.g. the recheck
+        job refreshing the reason of a file that is STILL broken after a re-verify."""
+        cursor = self.conn.cursor()
+        cursor.execute('UPDATE files SET broken_reason = ? WHERE id = ?', (reason, file_id))
         self.conn.commit()
 
     def get_unphashed_files(self, limit=None):

@@ -451,6 +451,82 @@ def _decode_failure(exc) -> tuple:
     return THUMB_SAVE_FAILED, f'thumbnail: could not read source ({type(exc).__name__}): {exc}'
 
 
+# Signatures of a DECODER verdict on the file's bytes — a message that says "these
+# bytes cannot be decoded" rather than "our side failed while trying". Used by
+# _decode_error_text() for the bulk-job paths (detect-faces / pair-embed writer)
+# which, unlike the exception-based sites above, only ever hold the failure as a
+# STRING: face_detector.detect_faces returns (path, faces, str(exc)) per image and
+# embedders.embed_shared's `failed` list carries (path, str(exc)) — by the time the
+# job loop sees it, the exception class is gone, so broken_finder.is_decode_error
+# (which inspects the exception object) can't be applied. Changing those upstream
+# contracts to return typed errors is out of scope here (face_detector's result
+# shape is the worker protocol's wire format, pinned by its own tests); instead we
+# recognise the text the decoders themselves emit, mirroring what broken_finder
+# classifies by exception type. Probed on this repo's PIL / OpenCV 5.1:
+#
+#   PIL (truncated or corrupt stream):     'image file is truncated (N bytes not processed)'
+#   PIL (nothing decodable in the bytes):  UnidentifiedImageError "cannot identify image file '<path>'"
+#   PIL libjpeg (scan data cut short):     'broken data stream when reading image file' /
+#                                           'Truncated File Read' / 'Premature end of JPEG file'
+#   PNG (torn tail):                       'image file is truncated' (covered by the first)
+#   OpenCV 5 (raises where 4.x returned None, incl. cv2.error):
+#                                           "can't read header: ... Unexpected end of input stream",
+#                                           'error: (-2:Unspecified error) Unexpected end of input stream ...'
+#   libjpeg-turbo pixel-buffer guard:      'Decompressed Data Too Large'
+#   decoded but no usable geometry:         'image has zero width'
+#
+# Exclusions are checked FIRST (an infra failure must never be read as bad data):
+# the string forms of the OSErrors broken_finder.INFRA_ERRNOS names — [Errno 24/23]
+# too many open files, [Errno 13/1] permission, [Errno 2] the file vanished,
+# [Errno 28] no space, [Errno 5] I/O — plus MemoryError, ours too. Unknown text
+# (a bug, a worker transport message like 'cannot read file: No such file or
+# directory', 'no embedding returned', 'unsupported extension', GPU-fatal ONNX
+# noise) also never marks: only a recognised decoder verdict does.
+_DECODE_ERROR_TEXTS = (
+    'image file is truncated',         # PIL: cut-off stream (GIF/JPEG/PNG) — the torn-write case
+    'cannot identify image file',      # PIL UnidentifiedImageError: nothing decodable in the bytes
+    'truncated file read',             # PIL/libjpeg read() hit EOF mid-scan
+    'premature end of jpeg',           # libjpeg scan ended before the decoder's fill buffer
+    'broken data stream',              # PIL: corrupt-but-partial stream, read() refused
+    "can't read header",               # OpenCV 5: header-level decode refusal (raised cv2.error)
+    'unexpected end of input stream',  # OpenCV 5 bitstream reader: ran out of input
+    'decompressed data too large',     # libjpeg-turbo buffer guard (corrupt dimensions table)
+    'image has zero width',            # a decoded file with no usable geometry
+    'cv2.error',                       # OpenCV 5's raised decode errors ('cv2.error: ...')
+)
+
+_INFRA_ERROR_TEXTS = (
+    'too many open files',     # EMFILE / ENFILE — fd exhaustion is ours, not the file's
+    'permission denied',       # EACCES / EPERM
+    'no such file',            # ENOENT — vanished mid-job (also 'cannot read file: No such file or directory')
+    'no space left',           # ENOSPC
+    'input/output error',      # EIO
+    'memoryerror',             # OOM: our-side, never a verdict on the bytes
+)
+
+
+def _decode_error_text(msg) -> str:
+    """The decoder-failure text of a per-image error message STRING, or None when
+    the message is an infra/our-side failure or unrecognised (→ the caller must
+    only log it, never mark the file damaged). The string-form twin of
+    broken_finder.decode_failure_reason: jobs that receive per-image failures as
+    text (face_detector.detect_faces' (path, faces, error) rows, the embedders'
+    failed=[(path, msg)] entries) route their mark decision through this — see the
+    WHY comment above _DECODE_ERROR_TEXTS for the signature list and provenance."""
+    if not msg:
+        return None
+    low = str(msg).lower()
+    # Infra FIRST: an OSError errno text never marks, even when it also happens to
+    # carry a word a decode signature would otherwise match on.
+    for sig in _INFRA_ERROR_TEXTS:
+        if sig in low:
+            return None
+    for sig in _DECODE_ERROR_TEXTS:
+        if sig in low:
+            return str(msg)
+    return None
+
+
 def _resize_and_save_thumb(img, dst_path: str) -> tuple:
     """Shared tail: resize a decoded PIL image to 400 px wide and atomically save it.
     Anything failing here is on our side (the source already decoded)."""
@@ -1973,9 +2049,12 @@ def create_app(data_root: str) -> FastAPI:
         """A file that exists on disk but can't be decoded is damaged — mark it broken
         (so it shows up in the Damaged bucket) and log why. Shared by every decode site
         so 'can't decode at any point' consistently lands in Damaged. Safe: the broken
-        flag does NOT hide the file from browsing (see get_broken_files semantics)."""
+        flag does NOT hide the file from browsing (see get_broken_files semantics).
+        The same reason text is persisted to files.broken_reason so the Damaged
+        bucket can show WHY without digging through .media/error.db (which is keyed
+        by path and loses track the moment the file moves or a copy is repointed)."""
         errors.log(path, f'decode failed → marked damaged: {reason}')
-        db.mark_broken(file_id)
+        db.mark_broken(file_id, reason=reason)
 
     @app.get('/thumb/{file_id}')
     def serve_thumb(file_id: int):
@@ -5425,7 +5504,17 @@ def create_app(data_root: str) -> FastAPI:
             srows, drows, ok = [], [], []
             for (fid, abs_path, need_s, need_d), pair, err in zip(live, pairs, errs):
                 if pair is None:
-                    errors.log(abs_path, f'siglip+dino: {err or "no embedding returned"}')
+                    err = err or 'no embedding returned'
+                    errors.log(abs_path, f'siglip+dino: {err}')
+                    # Same doctrine as every other decode site: only a decoder verdict
+                    # on the bytes marks the file damaged. err is a STRING (the embed
+                    # path's failed=[(path, msg)]), so classify by signature; infra
+                    # (EMFILE/ENOSPC/OOM, a vanished file, a transport message) and
+                    # unknown text stay log-only, as before.
+                    reason = _decode_error_text(err)
+                    if reason is not None:
+                        errors.log(abs_path, f'siglip+dino → marked damaged: {reason}')
+                        db.mark_broken(fid, reason=f'siglip+dino: {reason}')
                     failed += 1
                     continue
                 if need_s:
@@ -5824,7 +5913,19 @@ def create_app(data_root: str) -> FastAPI:
                 status, msg = _make_thumbnail(abs_path, thumb_path)
                 if msg:
                     errors.log(rel_path, msg)
+                if status == THUMB_DAMAGED:
+                    # The thumbnail's decode verdict on the source: persist the flag
+                    # WITH the reason so the Damaged bucket can say why (and the
+                    # job loop's failed count already covers it). _make_thumbnail
+                    # has already classified via _decode_failure / is_decode_error,
+                    # so msg here IS the decoder's text — no re-classification.
+                    reason = msg or 'phash: thumbnail decode failed'
+                    errors.log(rel_path, f'phash → marked damaged: {reason}')
+                    db.mark_broken(fid, reason=reason)
+                    return False
                 if status != THUMB_OK:
+                    # THUMB_SAVE_FAILED: our side (ENOSPC/EACCES/EIO, an infra read
+                    # error) — logged above, never marked, retried next run.
                     return False
             with PILImage.open(thumb_path) as im:
                 ph, dh = phasher.compute_hashes(im)
@@ -5916,7 +6017,10 @@ def create_app(data_root: str) -> FastAPI:
                 for time_ms, jpeg in frames:
                     _save_captured_still(parent_row, jpeg, time_ms)
                 if not all_ok:
-                    db.mark_broken(fid)
+                    # The same text errors.log gets, so the Damaged bucket can show
+                    # it too (files.broken_reason) — see mark_broken.
+                    db.mark_broken(fid, reason='capture-frames: video damaged — only '
+                                   f'{len(frames)}/{len(phasher.VIDEO_FRACTIONS)} frames captured')
                     errors.log(rel_path, 'capture-frames: video damaged — only '
                                f'{len(frames)}/{len(phasher.VIDEO_FRACTIONS)} frames captured')
                     failed += 1
@@ -6433,6 +6537,16 @@ def create_app(data_root: str) -> FastAPI:
                             if nxt is not None:
                                 nxt.cancel()
                             raise
+                        # A decoder verdict on the bytes (truncated stream, unidentifiable
+                        # file…) also flags the file damaged WITH its reason, so a torn
+                        # write stops being re-picked by every job. AFTER the GPU-fatal
+                        # check: an infra / our-side error (EMFILE, vanished, a model
+                        # crash that isn't fatal) says nothing about the bytes and stays
+                        # log-only, exactly as before.
+                        reason = _decode_error_text(error)
+                        if reason is not None:
+                            errors.log(rel_path, f'detect-faces → marked damaged: {reason}')
+                            db.mark_broken(fid, reason=f'detect-faces: {reason}')
                         failed += 1
                         on_progress(done, failed)
                         continue
@@ -6642,7 +6756,7 @@ def create_app(data_root: str) -> FastAPI:
                             errors.log(rel, f'czkawka flagged it ({reason}) but it decodes — not marked damaged')
                             continue
                     errors.log(rel, f'czkawka → marked damaged: {reason}')
-                    db.mark_broken(fid)
+                    db.mark_broken(fid, reason=reason)
                     marked += 1
                     broken_scan_job['marked'] = marked
             except Exception as exc:  # hook-allow: broad — background job; error surfaced in job status
@@ -6677,10 +6791,21 @@ def create_app(data_root: str) -> FastAPI:
                     elif abs_path is not None and ext in VIDEO_EXTENSIONS:
                         healthy, _msg = broken_finder.verify_video(abs_path)
                     if healthy is True:
-                        db.conn.execute('UPDATE files SET broken = NULL WHERE id = ?', (r['id'],))
+                        # broken_reason goes with the flag it explained: leaving the
+                        # old text behind would describe a decode that no longer
+                        # fails (and a later reasonless mark_broken would resurrect
+                        # it as if it were fresh, see mark_broken's COALESCE).
+                        db.conn.execute('UPDATE files SET broken = NULL, broken_reason = NULL '
+                                        'WHERE id = ?', (r['id'],))
                         db.conn.commit()
                         errors.log(r['path'], 're-check: decodes fine → no longer marked damaged')
                         recheck_job['cleared'] += 1
+                    elif healthy is False and _msg:
+                        # Still damaged — refresh the why-text with this fresh verify
+                        # message (it replaces a possibly-stale reason from an older
+                        # decoder run; a reasonless mark_broken would have kept the
+                        # old one forever).
+                        db.set_broken_reason(r['id'], _msg)
                     recheck_job['done'] += 1
             except Exception as exc:  # hook-allow: broad — background job; error surfaced in job status
                 recheck_job['error'] = compute.job_error_text(exc)
@@ -10675,9 +10800,13 @@ def create_app(data_root: str) -> FastAPI:
     def api_broken_list(limit: int = 500):
         """Damaged/broken files (files.broken set — e.g. a video whose frames wouldn't
         decode in the capture-frames job). JSON so it's scriptable, e.g.:
-            curl http://HOST/api/broken"""
+            curl http://HOST/api/broken
+        `reason` is the decoder text captured at mark time (files.broken_reason);
+        NULL for flags set before that column existed — callers must treat it as
+        "unknown reason", not "no reason"."""
         items = [{'file_id': r['id'], 'filename': os.path.basename(r['path']), 'path': r['path'],
-                  'is_video': os.path.splitext(r['path'])[1].lower() in VIDEO_EXTENSIONS}
+                  'is_video': os.path.splitext(r['path'])[1].lower() in VIDEO_EXTENSIONS,
+                  'reason': r['broken_reason']}
                  for r in db.get_broken_files(limit)]
         return {'items': items, 'total': db.count_broken_files()}
 

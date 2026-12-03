@@ -49,6 +49,8 @@
   .trash-reason { display:inline-block; background:rgba(255,255,255,.12); border-radius:10px;
     padding:1px 8px; margin-bottom:4px; }
   .trash-note { color:var(--muted, #999); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .trash-why { color:var(--muted, #999); font-size:0.9em; overflow:hidden; display:-webkit-box;
+    -webkit-line-clamp:2; -webkit-box-orient:vertical; margin-top:2px; }
   .trash-restore { width:100%; margin-top:4px; cursor:pointer; }
 </style>
 {% endblock %}
@@ -193,11 +195,18 @@
       items.forEach(function (it) {
         var card = document.createElement('div');
         card.className = 'trash-card';
+        // Damaged cards: the badge stays the type signal; it.reason (from
+        // files.broken_reason, see /api/broken) is the decoder's own why-text,
+        // shown as a clamped line with the full message in the title so a long
+        // exception string still fits the 160px grid cell. Missing (null) for
+        // flags set before the column existed — nothing is shown then, matching
+        // the old look rather than a misleading "unknown reason".
         card.innerHTML =
           '<a href="/photo/' + it.file_id + '"><img src="/thumb/' + it.file_id + '" alt="" loading="lazy"></a>' +
           '<div class="trash-meta">' +
             '<span class="trash-reason">' + (it.is_video ? '▶ video' : 'image') + '</span><br>' +
             '<span class="trash-note" title="' + esc(it.path) + '">' + esc(it.filename) + '</span>' +
+            (it.reason ? '<div class="trash-why" title="' + esc(it.reason) + '">' + esc(it.reason) + '</div>' : '') +
           '</div>';
         grid.appendChild(card);
       });

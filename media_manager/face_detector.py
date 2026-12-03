@@ -9,6 +9,7 @@ import numpy as np
 from .formats import IMAGE_EXTENSIONS as SUPPORTED_EXTENSIONS
 import time
 from . import compute
+from .broken_finder import is_infra_error
 from .face_timing import FaceTimings, tadd
 
 # OpenCV refuses WebP files over 64 MiB by default (animated WebPs from uploads
@@ -21,9 +22,22 @@ def _read_bgr(path):
     """cv2.imread with a Pillow fallback (frame 0 only, like every other
     pipeline here) for files OpenCV's codecs reject (oversized/odd WebP etc.)."""
     import cv2  # hook-allow: lazy — heavy dep (cv2)
-    img = cv2.imread(path)
-    if img is not None:
-        return img
+    try:
+        img = cv2.imread(path)
+    except Exception as exc:  # hook-allow: broad — any imread failure, classified below
+        # OpenCV 5 RAISES on truncated/corrupt files (4.x returned None) — most
+        # notably cv2.error on a cut-off GIF: 'can't read header: Unexpected end
+        # of input stream'. That is a decoder verdict on the bytes, not a crash:
+        # fall through to the Pillow fallback exactly as a None return would, so
+        # the per-image error contract (PIL's own decode error surfaces when both
+        # decoders fail) is preserved. Our-side failures (EMFILE, out of memory)
+        # say nothing about the file and must NOT be misread as bad data — those
+        # propagate, same contract as broken_finder.verify_image.
+        if is_infra_error(exc):
+            raise
+    else:
+        if img is not None:
+            return img
     from PIL import Image
     with Image.open(path) as pil:
         rgb = pil.convert('RGB')
@@ -55,7 +69,14 @@ def _read_bgr_capped(path, max_side=None):
         orig_long = 0
     img = None
     if orig_long >= 2 * cap and path.lower().endswith(('.jpg', '.jpeg')):
-        img = cv2.imread(path, cv2.IMREAD_REDUCED_COLOR_2)
+        # OpenCV 5 raises where 4.x returned None (see _read_bgr) — a raised
+        # REDUCED_COLOR_2 read is just a decode refusal, so fall through to the
+        # full read below; an infra failure propagates untouched.
+        try:
+            img = cv2.imread(path, cv2.IMREAD_REDUCED_COLOR_2)
+        except Exception as exc:  # hook-allow: broad — classified by is_infra_error
+            if is_infra_error(exc):
+                raise
     if img is None:
         img = _read_bgr(path)
     long_now = max(img.shape[:2])

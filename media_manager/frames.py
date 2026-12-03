@@ -7,13 +7,36 @@ This module is the one shared place that knows how to look past frame 0.
 """
 from PIL import Image
 
+from .broken_finder import is_infra_error
+
 
 def get_frame_count(path) -> int:
     """Return how many frames `path` has. 1 for any non-animated (or single-frame)
-    image — Pillow's n_frames reads the file's frame directory, it doesn't decode
-    every frame, so this is cheap even for a large animation."""
-    with Image.open(path) as img:
-        return getattr(img, 'n_frames', 1)
+    image. Pillow's n_frames only reads the file's frame directory — but a
+    TRUNCATED animation can make even that raise (struct.error /
+    UnidentifiedImageError), and a directory that survives truncation can still
+    point at frames that don't fully exist. So count by actually walking the
+    frames with seek(): a decode error part-way through means the frames after
+    the cut don't exist — return how many read fine (0 if none), matching
+    extract_frame's None-on-error contract. Infra errors (EMFILE, OOM) are ours,
+    not the file's — those re-raise so callers retry instead of caching a bogus
+    count."""
+    count = 0
+    try:
+        with Image.open(path) as img:
+            while True:
+                try:
+                    img.seek(count)
+                except (EOFError, OSError, ValueError, IndexError):
+                    break
+                count += 1
+    except Exception as exc:  # hook-allow: broad — classified: infra re-raises, decode → 0
+        # Covers Image.open itself raising on a header too truncated to parse
+        # (UnidentifiedImageError) — no frames were readable.
+        if is_infra_error(exc):
+            raise
+        return 0
+    return count
 
 
 def extract_frame(path, frame_index: int):
