@@ -182,5 +182,15 @@ def test_set_suggestions_use_stored_prompts_even_when_empty(env):
     assert names and names[0] == 'near', names
 
 
+def test_entity_prompts_wired_before_photo_only_early_return():
+    """app.js's one big init IIFE has a top-level `if (!fileId) return;` that every
+    non-photo page (search/category/set) hits. The steering-prompt init must come
+    before it, or its form never gets a submit handler and the browser falls back
+    to a plain GET to /search."""
+    js = os.path.join(os.path.dirname(web.__file__), 'static', 'app.js')
+    src = open(js, encoding='utf-8').read()
+    assert src.index("querySelectorAll('.entity-prompts')") < src.index('const fileId = window.MEDIA_FILE_ID;')
+
+
 if __name__ == '__main__':
     raise SystemExit(pytest.main([__file__, '-q']))
