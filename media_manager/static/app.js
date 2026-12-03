@@ -515,8 +515,6 @@
   window.wireSwipeAutoControls = function (opts) {
     const prefix = opts.prefix;
     const kind = opts.kind || prefix;
-    const HARD_CAP = 50;
-    const COUNTDOWN_MS = 3000;
     const getStack = opts.getStack || function () { return null; };
     const getScore = opts.getScore || function (c) { return c.score; };
     const isMember = opts.isMember || function () { return false; };
@@ -546,30 +544,17 @@
     const toggle = $('auto-approve-toggle');
     const thr = $('auto-approve-threshold');
     const note = $('auto-approve-note');
-    const cd = $('auto-approve-countdown');
-    // "Skip timeout": only meaningful while auto-approve is ON; approves the
-    // qualifying top card at once instead of after the 3 s countdown. Like the
-    // toggle itself it is never restored as ON (not persisted).
-    const skip = $('skip-timeout-toggle');
-    const skipLabel = $('skip-timeout-label');
-    let timer = null, tick = null, streak = 0;
+    // Id of the queued approve microtask (0 = none). A newer arm() or cancel() voids it.
+    let pendingId = 0, seq = 0;
     if (thr) {
       const sv = parseFloat(lsGet(KEY_THR));
       thr.value = (isFinite(sv) && sv >= 0 && sv <= 1 ? sv : defaultThreshold).toFixed(2);
     }
     if (toggle) toggle.checked = false;
-    function syncSkip() {
-      const on = !!(toggle && toggle.checked);
-      if (skip) { skip.disabled = !on; if (!on) skip.checked = false; }
-      if (skipLabel) skipLabel.style.display = on ? 'flex' : 'none';
-    }
-    syncSkip();
 
-    function cancel() {
-      if (timer) { clearTimeout(timer); timer = null; }
-      if (tick) { clearInterval(tick); tick = null; }
-      if (cd) { cd.style.display = 'none'; cd.textContent = ''; }
-    }
+    // Voids any queued approve. Nothing waits any more (no countdown), so this only
+    // drops a pending microtask; kept so the returned API stays the same.
+    function cancel() { pendingId = 0; }
     function inputFocused() {
       const el = document.activeElement;
       if (!el) return false;
@@ -580,7 +565,7 @@
       const t = (el.type || 'text').toLowerCase();
       return !(t === 'checkbox' || t === 'radio' || t === 'range' || t === 'button' || t === 'submit');
     }
-    // Re-validated right before every approve (countdown end or skip microtask).
+    // Re-validated right before every approve (in the queued microtask).
     function stillValid(card) {
       const st = getStack();
       if (!toggle.checked || !st || inputFocused()) return null;
@@ -588,13 +573,6 @@
       return st;
     }
     function commit(st, card) {
-      streak++;
-      if (streak >= HARD_CAP) {
-        toggle.checked = false;
-        if (skip) skip.checked = false;
-        syncSkip();
-        if (note) note.textContent = 'Auto-approve paused after ' + HARD_CAP + ' in a row \u2014 review the results, then tick it again to continue.';
-      }
       if (opts.approve) opts.approve(card); else st.decide('confirm');
     }
     function arm(card) {
@@ -606,46 +584,19 @@
       const score = getScore(card);
       if (!isFinite(threshold) || typeof score !== 'number' || !isFinite(score) || score < threshold) return;
       if (isMember(card) || inputFocused()) return;
-      if (skip && skip.checked) {
-        // Skip timeout: no countdown, no Cancel element. Approve on a microtask so
-        // the stack has finished rendering before decide() mutates it.
-        Promise.resolve().then(function () {
-          const st = stillValid(card);
-          if (st && skip.checked) commit(st, card);
-        });
-        return;
-      }
-      const end = Date.now() + COUNTDOWN_MS;
-      function render() {
-        if (!cd) return;
-        cd.innerHTML = 'Auto-approving in ' + Math.max(1, Math.ceil((end - Date.now()) / 1000)) +
-          's (score ' + score.toFixed(2) + ') <button type="button" class="btn-similar" style="font-size:0.85em;padding:2px 8px;">Cancel</button>';
-        cd.style.display = '';
-        const b = cd.querySelector('button');
-        if (b) b.addEventListener('click', cancel);
-      }
-      render();
-      tick = setInterval(function () {
-        if (cd && cd.firstChild) {
-          const n = Math.max(1, Math.ceil((end - Date.now()) / 1000));
-          cd.firstChild.textContent = 'Auto-approving in ' + n + 's (score ' + score.toFixed(2) + ') ';
-        }
-      }, 250);
-      timer = setTimeout(function () {
-        cancel();
+      // Approve on a microtask (no timer) so the stack has finished rendering
+      // before decide() mutates it. Re-checked inside the microtask.
+      const id = pendingId = ++seq;
+      Promise.resolve().then(function () {
+        if (id !== pendingId) return;
+        pendingId = 0;
         const st = stillValid(card);
         if (st) commit(st, card);
-      }, COUNTDOWN_MS);
+      });
     }
     if (toggle) toggle.addEventListener('change', function () {
-      streak = 0;
-      syncSkip();
       const st = getStack();
       if (toggle.checked) arm(st && st.getTopCard ? st.getTopCard() : null); else cancel();
-    });
-    if (skip) skip.addEventListener('change', function () {
-      const st = getStack();
-      arm(st && st.getTopCard ? st.getTopCard() : null);
     });
     if (thr) thr.addEventListener('change', function () {
       lsSet(KEY_THR, thr.value);
