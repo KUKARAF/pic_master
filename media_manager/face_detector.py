@@ -185,7 +185,7 @@ ROTATION_GATE_ROLL = 30.0
 # real score, and a detection too weak or too tiny is never rotated at all.
 ROTATION_MIN_ADOPT_SCORE = 0.6
 ROTATION_MIN_DET_SCORE = 0.3
-ROTATION_MIN_FACE_PX = 24
+ROTATION_MIN_FACE_PX = 16
 # Slack around a user-drawn box in embed_bbox. Unchanged default: it is enough for
 # SCRFD to re-find the face (measured 0.77-0.85) while staying tight enough that a
 # neighbouring face in a crowd shot doesn't wander into the crop.
