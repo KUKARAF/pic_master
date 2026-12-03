@@ -11,6 +11,7 @@ so a tag/face/set-membership recorded against a checksum stays correctly attache
 that photo forever, independent of anything that ever happens to media.db."""
 import os
 import json
+import re
 import shutil
 import sqlite3
 import threading
@@ -19,6 +20,16 @@ from collections import Counter
 
 from media_manager.database import ThreadLocalDB
 from media_manager.migrations import MIGRATIONS
+
+# Auto-generated identity names. 'Unnamed N' is what every new placeholder gets
+# (generate_placeholder_identity_name); 'Unknown N' is the legacy scheme that older
+# rows may still carry. Both are recognised; only 'Unnamed N' is ever minted.
+PLACEHOLDER_NAME_RE = re.compile(r'^(?:Unnamed|Unknown) (\d+)$')
+
+
+def is_placeholder_identity_name(name):
+    """True for an auto-generated placeholder name ('Unnamed N' or legacy 'Unknown N')."""
+    return bool(PLACEHOLDER_NAME_RE.match(name or ''))
 
 
 def _bbox_iou(a, b):
@@ -4618,11 +4629,11 @@ class ManualDB(ThreadLocalDB):
         return result
 
     def generate_placeholder_identity_name(self):
-        """The next 'Unnamed N' not currently in use — lets a face/identity get
-        confirmed without requiring a human-typed name up front (see
-        assign_identity/promote_auto_face callers in web.py). Renaming later just
-        goes through the normal rename_identity path; this only ever picks the
-        starting string."""
+        """The next 'Unnamed N' not currently in use — the ONE generator for every
+        auto-named identity (blank-name confirms, face-group prefill and approve).
+        Renaming later just goes through the normal rename_identity path; this only
+        ever picks the starting string. Legacy 'Unknown N' rows are never renamed or
+        reused as a new name; they are only recognised (is_placeholder_identity_name)."""
         existing = {name for name, _count in self.get_all_identities()}
         n = 1
         while f'Unnamed {n}' in existing:

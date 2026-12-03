@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from media_manager import compute, face_clusters
+from media_manager.manual_db import is_placeholder_identity_name
 from media_manager.web import create_app
 
 D = 64
@@ -110,7 +111,7 @@ def test_approve_confirms_trust2_and_removes_group(env):
     keep = faces[0][:-1]             # user removed one face
     r = client.post('/api/face-groups/%d/approve' % g['id'], json={'name': 'Alice', 'face_ids': keep})
     assert r.status_code == 200, r.text
-    assert r.json() == {'approved': 5, 'skipped': 0}
+    assert r.json() == {'approved': 5, 'skipped': 0, 'name': 'Alice'}
     rows = manual.conn.execute(
         "SELECT trust, origin, source_face_id FROM faces WHERE identity = 'Alice'").fetchall()
     assert len(rows) == 5 and {r_[0] for r_ in rows} == {2} and {r_[1] for r_ in rows} == {'human'}
@@ -137,7 +138,7 @@ def test_approve_skips_foreign_and_named_faces(env):
     assert client.post('/api/faces/auto:%d/identity' % faces[0][0], json={'name': 'Bob'}).status_code == 200
     r = client.post('/api/face-groups/%d/approve' % g['id'],
                     json={'name': 'Alice', 'face_ids': faces[0] + faces[1][:1]}).json()
-    assert r == {'approved': 5, 'skipped': 2}
+    assert r == {'approved': 5, 'skipped': 2, 'name': 'Alice'}
     assert manual.conn.execute("SELECT COUNT(*) FROM faces WHERE identity = 'Bob'").fetchone()[0] == 1
 
 
@@ -334,18 +335,83 @@ def test_approving_person_hides_similar_group_and_invalidates_cache(env):
     assert client.get('/api/face-groups/next?threshold=0.55&include_approved=1').json()['remaining_groups'] == 2
 
 
-def test_default_name_is_next_free_unknown_n(env):
-    """The name box is prefilled with 'Unknown N' (one past the highest existing one)."""
+def test_default_name_is_next_free_unnamed_n(env):
+    """The name box is prefilled from the shared generator: 'Unnamed N', never 'Unknown N'."""
     _app, client, faces, (_db, _manual) = env
     _compute(client)
     g = client.get('/api/face-groups/next?threshold=0.55').json()['group']
-    assert g['default_name'] == 'Unknown 1'
-    # approve the biggest group under 'Unknown 1' -> the next group's default moves on
+    assert g['default_name'] == 'Unnamed 1'
+    # approve the biggest group under 'Unnamed 1' -> the next group's default moves on
     r = client.post('/api/face-groups/%d/approve' % g['id'],
-                    json={'name': g['default_name'], 'face_ids': [f['face_id'] for f in g['faces']]})
+                    json={'name': g['default_name'], 'face_ids': [f['face_id'] for f in g['faces']],
+                          'auto': True})
     assert r.status_code == 200, r.text
+    assert r.json()['name'] == 'Unnamed 1'
     nxt = client.get('/api/face-groups/next?threshold=0.55').json()['group']
-    assert nxt is not None and nxt['default_name'] == 'Unknown 2'
+    assert nxt is not None and nxt['default_name'] == 'Unnamed 2'
+
+
+def test_back_to_back_groups_with_stale_prefill_get_different_names(env):
+    """Both groups are served with the same prefill 'Unnamed 1' before either is approved.
+    Approving the second one must not merge into the first identity."""
+    _app, client, faces, (_db, manual) = env
+    _compute(client)
+    g1 = client.get('/api/face-groups/next?threshold=0.55').json()['group']
+    g2 = client.get('/api/face-groups/next?threshold=0.55&skip=1').json()['group']
+    assert g1['default_name'] == g2['default_name'] == 'Unnamed 1'
+    ids1 = [f['face_id'] for f in g1['faces']]
+    ids2 = [f['face_id'] for f in g2['faces']]
+    r1 = client.post('/api/face-groups/%d/approve' % g1['id'],
+                     json={'name': 'Unnamed 1', 'face_ids': ids1, 'auto': True})
+    assert r1.status_code == 200 and r1.json()['name'] == 'Unnamed 1'
+    r2 = client.post('/api/face-groups/%d/approve' % g2['id'],
+                     json={'name': 'Unnamed 1', 'face_ids': ids2, 'auto': True})
+    assert r2.status_code == 200, r2.text
+    assert r2.json()['approved'] == len(ids2)
+    assert r2.json()['name'] == 'Unnamed 2'
+    names = dict(manual.get_all_identities())
+    assert names.get('Unnamed 1') == len(ids1)
+    assert names.get('Unnamed 2') == len(ids2)
+
+
+def test_typed_placeholder_name_is_never_altered(env):
+    """A name the user typed is used exactly as typed, even if it looks like a placeholder."""
+    _app, client, faces, (_db, manual) = env
+    _compute(client)
+    g1 = client.get('/api/face-groups/next?threshold=0.55').json()['group']
+    ids1 = [f['face_id'] for f in g1['faces']]
+    client.post('/api/face-groups/%d/approve' % g1['id'],
+                json={'name': 'Unnamed 1', 'face_ids': ids1, 'auto': True})
+    g2 = client.get('/api/face-groups/next?threshold=0.55').json()['group']
+    ids2 = [f['face_id'] for f in g2['faces']]
+    r = client.post('/api/face-groups/%d/approve' % g2['id'],
+                    json={'name': 'Unnamed 1', 'face_ids': ids2, 'auto': False})
+    assert r.status_code == 200 and r.json()['name'] == 'Unnamed 1'
+    assert dict(manual.get_all_identities())['Unnamed 1'] == len(ids1) + len(ids2)
+
+
+def test_legacy_unknown_identity_untouched_and_recognised(env):
+    """A pre-existing 'Unknown N' identity keeps its name and faces, is recognised as a
+    placeholder, and a stale auto prefill never merges into it."""
+    _app, client, faces, (_db, manual) = env
+    _compute(client)
+    assert is_placeholder_identity_name('Unknown 3')
+    assert is_placeholder_identity_name('Unnamed 3')
+    assert not is_placeholder_identity_name('Unknown')
+    assert not is_placeholder_identity_name('Unknown 3x')
+    assert not is_placeholder_identity_name('Alice')
+    # legacy row created by a typed name on one face of the small cluster
+    r = client.post('/api/faces/auto:%d/identity' % faces[2][0], json={'name': 'Unknown 3'})
+    assert r.status_code == 200
+    before = dict(manual.get_all_identities())
+    g = client.get('/api/face-groups/next?threshold=0.55').json()['group']
+    assert g['default_name'] == 'Unnamed 1'   # legacy names don't drive the new scheme
+    ids = [f['face_id'] for f in g['faces']]
+    r = client.post('/api/face-groups/%d/approve' % g['id'],
+                    json={'name': 'Unknown 3', 'face_ids': ids, 'auto': True})
+    assert r.status_code == 200 and r.json()['name'] == 'Unnamed 1'
+    after = dict(manual.get_all_identities())
+    assert after['Unknown 3'] == before['Unknown 3']
 
 
 def test_group_served_whole_above_old_200_cap(env, monkeypatch):

@@ -71,7 +71,7 @@ from media_manager.formats import (
 from media_manager.gen_service import ComfyUIClient
 from media_manager.hasher import FileHasher
 from media_manager.ignore import IgnoreRules
-from media_manager.manual_db import AUTO_MATCH_THRESHOLD, FACE_SAME_BOX_IOU, ManualDB, _bbox_iou, include_ai_enabled
+from media_manager.manual_db import AUTO_MATCH_THRESHOLD, FACE_SAME_BOX_IOU, ManualDB, _bbox_iou, include_ai_enabled, is_placeholder_identity_name
 from media_manager.media_manager import MediaManager, _parse_query, scan_folder
 from media_manager.object_encoder import ObjectEncoder
 from media_manager.remote_tag_trainer import _downscale_jpeg
@@ -156,6 +156,10 @@ class ReorderBody(BaseModel):
 class FaceGroupApproveBody(BaseModel):
     name: str
     face_ids: List[int] = []
+    # True when `name` is the untouched prefill (auto-approve or a default the user
+    # never edited). Only then may approve replace a placeholder name that is already
+    # taken; a typed name is always used exactly as typed.
+    auto: bool = False
 
 
 class FaceGroupRejectBody(BaseModel):
@@ -12536,18 +12540,11 @@ def create_app(data_root: str) -> FastAPI:
                 **remaining,
             }
 
-    _UNKNOWN_NAME_RE = re.compile(r'^Unknown (\d+)$')
-
     def _fg_default_name():
-        """Prefill for the name box: the next free 'Unknown N' (one past the highest
-        existing 'Unknown <n>' person), so an unnamed new group is saved under a
-        placeholder that can be renamed later."""
-        top = 0
-        for row in manual.get_all_identities():
-            m = _UNKNOWN_NAME_RE.match(row[0] or '')
-            if m:
-                top = max(top, int(m.group(1)))
-        return 'Unknown %d' % (top + 1)
+        """Prefill for the name box: the shared placeholder generator's next free
+        'Unnamed N', so an unnamed new group is saved under a placeholder that can be
+        renamed later. This is only a prefill; approve re-checks it (see approve)."""
+        return manual.generate_placeholder_identity_name()
 
     def _fg_find(group_id):
         for entry in face_group_cache.values():
@@ -12588,6 +12585,14 @@ def create_app(data_root: str) -> FastAPI:
             members = set(g['face_ids'])
             served = set(g['face_ids'][:FACE_GROUP_MAX_FACES])
             name = manual.resolve_identity_name(name)
+            # The prefill was computed when this group was served. If another group was
+            # approved since (back-to-back or concurrent auto-approve), the same placeholder
+            # may now belong to a different person: never merge into it, mint a fresh one.
+            # face_group_lock (held for the whole approve) serialises this check, the
+            # allocation and the writes below against every other approve/reject.
+            if (body.auto and is_placeholder_identity_name(name)
+                    and name in {row[0] for row in manual.get_all_identities()}):
+                name = manual.generate_placeholder_identity_name()
             approved = skipped = 0
             open_faces = db.filter_open_faces([f for f in wanted if f in members])
             for fid in wanted:
@@ -12611,7 +12616,7 @@ def create_app(data_root: str) -> FastAPI:
                 g['dead'] = True
             if was_fresh:
                 entry['ver'] = _fg_versions()   # our own writes are not "the library changed"
-            return {'approved': approved, 'skipped': skipped}
+            return {'approved': approved, 'skipped': skipped, 'name': name}
 
     @app.post('/api/face-groups/{group_id}/reject')
     def api_face_group_reject(group_id: int, body: FaceGroupRejectBody):

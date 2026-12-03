@@ -420,7 +420,7 @@
 
     renderSuggestion(g.suggested);
     // Pre-fill the name: a matching known person if there is one, else the next free
-    // 'Unknown N'. Never clobber what the user typed themselves — only an earlier auto-fill.
+    // 'Unnamed N'. Never clobber what the user typed themselves — only an earlier auto-fill.
     var auto = (g.suggested && g.suggested.name) || g.default_name || '';
     if (auto && (!els.name.value.trim() || els.name.dataset.auto === '1')) {
       els.name.value = auto;
@@ -433,7 +433,7 @@
 
   /* ---------- auto approve ---------- */
   // Auto mode: each group shown gets a 5 s countdown, then is approved under the name in
-  // the box (matched person or 'Unknown N') with the faces still kept. Touching the card
+  // the box (matched person or 'Unnamed N') with the faces still kept. Touching the card
   // (typing, removing a face, any click) pauses THAT group only; Reject/Skip/Esc/Stop or an
   // error end auto mode; a hidden tab pauses it so nothing is approved unattended.
   var AUTO_MS = 5000, TICK_MS = 100;
@@ -508,11 +508,13 @@
     clearAutoTimer();
     busy = true;
     updateApprove();
-    api('POST', '/api/face-groups/' + encodeURIComponent(group.id) + '/approve', { name: name, face_ids: ids })
+    var prefilled = els.name.dataset.auto === '1';   // still the untouched prefill
+    api('POST', '/api/face-groups/' + encodeURIComponent(group.id) + '/approve', { name: name, face_ids: ids, auto: prefilled })
       .then(function (d) {
         var n = num(d.approved, ids.length), sk = num(d.skipped, 0);
+        var used = d.name || name;   // the server may swap a stale placeholder for a fresh one
         els.name.value = ""; els.name.dataset.auto = "";
-        afterDecision('Approved ' + plural(n, 'face', 'faces') + ' as ' + name +
+        afterDecision('Approved ' + plural(n, 'face', 'faces') + ' as ' + used +
           (sk ? ' (' + sk + ' skipped)' : ''));
       })
       .catch(function (e) { busy = false; setAuto(false); updateApprove(); toast('Approve failed: ' + e.message, 'error'); });

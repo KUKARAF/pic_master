@@ -4335,7 +4335,7 @@
   });
   if (searchBodyState) boxDrawStates.push(searchBodyState);
 
-  /* Face naming modal — click any face chip (named or "Unknown") to name/rename
+  /* Face naming modal — click any face chip (named or "Unnamed") to name/rename
      it. Goes through the shared entity picker: fuzzy-search known people, pick
      one, or type a new name (or none at all — "Save without a name" confirms a
      distinct, still-unnamed person; the server auto-generates a placeholder
