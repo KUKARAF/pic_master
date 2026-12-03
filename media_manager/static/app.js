@@ -4489,6 +4489,11 @@
           else if (window.showToast) showToast('No matches found.');
           return;
         }
+        // A non-empty result can still carry a 'message' (e.g. the hybrid text+photo
+        // search falling back to text-only because this photo has no embedding yet)
+        // — surface it instead of silently dropping it. No sibling caller has ever
+        // set 'message' alongside real results, so this is a no-op for all of them.
+        if (data && data.message && window.showToast) showToast(data.message);
         setPhotoQueue(ids, opts.label, 0);
         window.openPhoto(ids[0]);  // swipe feed on mobile, /photo editor on desktop
       })
@@ -4550,6 +4555,40 @@
     }
 
     findDistanceBtn.addEventListener('click', runDistanceSearch);
+  }
+
+  /* Find pill — 🔍 segment: hybrid text + image-similarity search. Click toggles a
+     small inline panel (text input + "Ignore photo" checkbox, checked by default)
+     under the pill; submitting posts to /api/files/{id}/text-similarity-search and
+     opens the ranked matches in the same browsable watch-queue as every sibling
+     find-split segment. "Ignore photo" checked = pure text search; unchecked blends
+     in this photo's own SigLIP 2 embedding server-side. */
+  const findTextBtn = document.querySelector('.find-by-text-btn');
+  const findTextForm = document.getElementById('find-by-text-form');
+  const findTextInput = document.getElementById('find-by-text-input');
+  const findTextIgnorePhoto = document.getElementById('find-by-text-ignore-photo');
+  if (findTextBtn && findTextForm && findTextInput) {
+    findTextBtn.addEventListener('click', function () {
+      const open = findTextForm.style.display !== 'none';
+      findTextForm.style.display = open ? 'none' : 'flex';
+      if (!open) findTextInput.focus();
+    });
+    findTextForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      const q = findTextInput.value.trim();
+      if (!q) { findTextInput.focus(); return; }
+      openMatchesAsQueue({
+        el: findTextBtn,
+        url: '/api/files/' + fileId + '/text-similarity-search',
+        fetchInit: {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: q, ignore_photo: !!findTextIgnorePhoto.checked }),
+        },
+        label: 'Text search: ' + q,
+        extractIds: function (data) { return (data.results || []).map(function (r) { return r.file_id; }); },
+        onEmpty: function (data) { if (window.showToast) showToast((data && data.message) || 'No matches found for that search.'); },
+      });
+    });
   }
 
   /* Find pill — 🧍 body segment: draw a box around the person, then rank the library

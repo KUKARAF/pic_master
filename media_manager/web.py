@@ -422,6 +422,15 @@ class PatternSearchBody(RegionSearchBody):
     dino_weight: Optional[float] = None
 
 
+class TextSimilaritySearchBody(BaseModel):
+    """Find-split 🔍 segment: a free-text SigLIP 2 query, optionally blended with this
+    photo's own whole-image embedding. `ignore_photo=True` (the "Ignore photo" checkbox's
+    default) is pure text search; False blends in the photo's own embedding via the
+    standard CLIP-style combined-query trick: L2-normalize both vectors, sum, re-normalize."""
+    query: str
+    ignore_photo: bool = True
+
+
 def _gray_placeholder() -> bytes:
     """Return a gray 400×400 JPEG as bytes (used when thumbnail generation fails)."""
     img = PILImage.new('RGB', (400, 400), color=(180, 180, 180))
@@ -6036,6 +6045,53 @@ def create_app(data_root: str) -> FastAPI:
     def api_similar_siglip(file_id: int, limit: int = 50):
         """Image -> image similarity in the SigLIP 2 space (semantic similarity)."""
         return _similar_in_space('siglip', file_id, limit)
+
+    @app.post('/api/files/{file_id}/text-similarity-search')
+    def api_text_similarity_search(file_id: int, body: TextSimilaritySearchBody, limit: int = 50):
+        """Find-split 🔍 segment: hybrid text + image-similarity search. `ignore_photo`
+        (checked by default in the UI) does plain text -> image search, same ranking math
+        as /api/search/siglip-text. Unchecked, the query vector blends this photo's own
+        SigLIP 2 embedding with the typed text's embedding (normalize(normalize(photo) +
+        normalize(text)) -- the standard CLIP-style combined-query trick) so results lean
+        toward both "looks like this photo" and the typed phrase. Either way the whole
+        library is ranked and the current photo excluded from its own results. Same
+        response shape as _similar_in_space/_text_search: 'results' + 'cards', plus
+        'no_embedding'/'message' when the space is empty or (blended mode) this photo
+        has no embedding yet to blend in."""
+        _file_or_404(file_id)
+        q = (body.query or '').strip()
+        if not q:
+            raise HTTPException(status_code=400, detail='Empty query.')
+        try:
+            text_vec = np.asarray(_get_siglip_embedder().embed_text(q), dtype=np.float32)
+        except HTTPException:
+            raise
+        except Exception as exc:  # hook-allow: broad -- worker down / no GPU / model load: surface the message
+            raise HTTPException(status_code=502, detail=f'Could not embed the query: {exc}')
+        message = ''
+        query = text_vec
+        if not body.ignore_photo:
+            photo_bytes = db.get_space_embedding('siglip', file_id)
+            if photo_bytes is None:
+                message = (f'This photo has no siglip embedding yet; searched by text alone. '
+                            f'{NO_EMB_HINT}')
+            else:
+                photo_vec = np.frombuffer(photo_bytes, dtype=np.float32)
+                if photo_vec.shape[0] != text_vec.shape[0]:
+                    raise HTTPException(status_code=409, detail=(
+                        f'Photo embedding dim {photo_vec.shape[0]} != text embedding dim '
+                        f'{text_vec.shape[0]}: the model changed; re-run "Index SigLIP 2 + DINOv2".'))
+                pnorm, tnorm = float(np.linalg.norm(photo_vec)), float(np.linalg.norm(text_vec))
+                photo_unit = photo_vec / pnorm if pnorm > 0 else photo_vec
+                text_unit = text_vec / tnorm if tnorm > 0 else text_vec
+                query = _mean_unit([photo_unit, text_unit])
+        file_ids, checksums, scores = _score_space('siglip', query)
+        if scores.shape[0] == 0:
+            return {'results': [], 'cards': [], 'no_embedding': True,
+                    'message': f'No siglip embeddings exist yet. {NO_EMB_HINT}'}
+        results = _rank_space_results(file_ids, checksums, scores, limit, exclude_ids=(file_id,))
+        return {'results': results, 'cards': _cards_for_results(results),
+                'no_embedding': False, 'message': message}
 
     @app.get('/semantic', response_class=HTMLResponse)
     def semantic_page(request: Request, q: str = '', model: str = 'siglip2', page: int = 1):

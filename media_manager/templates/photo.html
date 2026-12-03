@@ -542,12 +542,16 @@
     </div>
   </div>
 
-  <!-- BOTTOM-LEFT: find — a single split pill. The magnifying glass is a static
-       label; the body and distance segments open their matches straight into the
-       photo watch-queue (same UX as the face 🔎), each with a hover tooltip. -->
+  <!-- BOTTOM-LEFT: find — a single split pill. The magnifying glass toggles an
+       inline text+image hybrid search (type a phrase, optionally blend in this
+       photo's own SigLIP 2 embedding); the body and distance segments open their
+       matches straight into the photo watch-queue (same UX as the face 🔎), each
+       with a hover tooltip. -->
   <div class="stage-pod stage-bottom-left">
     <div class="stage-pod-btn stage-pod-split find-split" role="group" aria-label="Find similar">
-      <span class="split-seg is-static" aria-hidden="true">🔍</span>
+      <button type="button" class="split-seg find-by-text-btn" data-file-id="{{ file.id }}"
+              title="Hybrid search — type a phrase to search by text, optionally blended with this photo's own look"
+              aria-label="Find by text">🔍</button>
       <span class="split-div"></span>
       <button type="button" class="split-seg find-by-body-btn" data-file-id="{{ file.id }}"
               title="Find by body — match this person's build/outfit across your library"
@@ -573,6 +577,19 @@
       </select>
       {% endif %}
     </div>
+    <!-- Hidden until the 🔍 segment is clicked: free-text (+ optional photo-blend)
+         hybrid search. Opens matches in the same browsable watch-queue every other
+         find-split segment uses (openMatchesAsQueue in app.js). -->
+    <form id="find-by-text-form" class="find-text-panel" style="display:none;" autocomplete="off">
+      <input type="search" id="find-by-text-input" placeholder="e.g. black laptop"
+             spellcheck="false" autocomplete="off"
+             title="Free-text phrase, embedded with SigLIP 2">
+      <label class="find-text-ignore-label" title="Checked: search by text alone. Unchecked: blend in this photo's own SigLIP 2 embedding.">
+        <input type="checkbox" id="find-by-text-ignore-photo" checked>
+        Ignore photo
+      </label>
+      <button type="submit" class="split-seg" style="padding:4px 8px;" title="Search">▶</button>
+    </form>
   </div>
 </div>
 {% endblock %}

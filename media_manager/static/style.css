@@ -1518,8 +1518,33 @@ input[type="range"] { accent-color: var(--accent); }
   color: inherit;
   cursor: pointer;
 }
-.find-split .split-seg.is-static { color: var(--text-muted); cursor: default; }
-.find-split .split-seg.is-static:hover { color: var(--text-muted); }
+/* 🔍 hybrid text+image search — a small glass panel that pops up ABOVE the find
+   pill (same "stage-bottom-left" corner) when the 🔍 segment is clicked. Plain
+   style.display toggle in JS, not the generic hover/pin pod system (this pod's
+   trigger is one segment of a multi-button split pill, not a single
+   .stage-pod-btn), styled to match .stage-pod-menu's glass look. */
+.find-text-panel {
+  position: absolute;
+  left: 0;
+  bottom: 100%;
+  margin: 0 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  color: var(--text);
+  background: rgba(10, 14, 10, .22);
+  backdrop-filter: blur(22px) saturate(150%);
+  -webkit-backdrop-filter: blur(22px) saturate(150%);
+  border: 1px solid rgba(255, 255, 255, .14);
+  border-radius: 12px;
+  box-shadow: 0 10px 34px rgba(0, 0, 0, .45);
+  z-index: 13;
+  white-space: nowrap;
+  font-size: .85em;
+}
+.find-text-panel input[type="search"] { min-width: 180px; padding: 4px 6px; }
+.find-text-ignore-label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
 
 /* Corner pods — a glass trigger + a glass popover menu opened on hover and
    pinned by click (JS toggles .is-open). */
