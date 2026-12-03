@@ -84,14 +84,6 @@
             title="Favorite (right-click to lower)">{% if file.favorite %}♥ {{ file.favorite }}{% else %}♡{% endif %}</button>
   </div>
 
-  <!-- bottom-left: generate a new AI image/video from this photo. Its own anchor
-       (stage-generate) so it floats just ABOVE the "Find similar" pod, which also
-       lives bottom-left — sharing stage-bottom-left would stack them and bury this. -->
-  <div class="stage-chrome stage-generate">
-    <button type="button" id="photo-generate-btn" class="stage-btn stage-btn-accent"
-            title="Generate a new AI image or video from this photo">🙌</button>
-  </div>
-
   <!-- TOP-CENTER: file info + title (and, for videos, the frames pod beside it) -->
   <div class="stage-topbar">
   <div class="stage-pod" data-pod>
@@ -574,6 +566,10 @@
         <option value="fused">fused</option>
       </select>
       {% endif %}
+      <span class="split-div"></span>
+      <button type="button" class="split-seg" id="photo-generate-btn"
+              title="Generate a new AI image or video from this photo"
+              aria-label="Generate a new AI image or video from this photo">🙌</button>
     </div>
     <!-- Hidden until the 🔍 segment is clicked: free-text (+ optional photo-blend)
          hybrid search. Opens matches in the same browsable watch-queue every other
