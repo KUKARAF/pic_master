@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% import "_macros.html" as macros %}
+
+{% block title %}{{ studio.name }} — media{% endblock %}
+
+{% block content %}
+<div class="page-heading">
+  <h1>{{ studio.name }}</h1>
+  <a href="/studios" class="sub">← Back to studios</a>
+  {{ macros.steering_summary('studio', studio.id, studio.name) }}
+</div>
+
+<p class="sub" style="margin-bottom:20px;">
+  {{ member_count }} image(s) carry this studio (directly or via its sets).
+  <a href="/sets?studio={{ studio.name | urlencode }}">Browse its sets</a>
+</p>
+
+<div class="section-title" style="margin-top:28px;margin-bottom:12px;">
+  Suggested photos for this studio
+</div>
+
+<div class="swipe-page">
+  <div class="swipe-stack-wrap" id="studio-swipe-stack"></div>
+  <div class="swipe-controls">
+    <button type="button" class="swipe-btn swipe-btn-reject" id="studio-swipe-reject-btn" title="Not this studio (↓)">✕</button>
+    <button type="button" class="swipe-btn swipe-btn-confirm" id="studio-swipe-confirm-btn" title="Belongs to this studio (↑)">✓</button>
+  </div>
+  <div class="swipe-hint">Swipe up to confirm, down to skip, left if not sure (or use ↑ / ↓ / ←)</div>
+  {{ macros.temp_steering('studio', studio.id, studio.name) }}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/swipe-core.js"></script>
+<script>
+(function () {
+  const studioId = {{ studio.id }};
+  const studioName = {{ studio.name | tojson }};
+
+  const stack = window.initSwipeStack({
+    stackElId: 'studio-swipe-stack',
+    confirmBtnId: 'studio-swipe-confirm-btn',
+    rejectBtnId: 'studio-swipe-reject-btn',
+    initialCards: [],
+    fetchMoreUrl: (excludeSet, biasKey, biasAction, need) =>
+      `/api/studios/${studioId}/suggestions/next?count=${need || 10}${window.tempSteeringQuery ? window.tempSteeringQuery() : ''}`,
+    renderCard: (card) => ({
+      imageUrl: `/thumb/${card.file_id}`,
+      questionHtml: `Is this from <strong>${escapeHtml(studioName)}</strong>?`,
+      scoreText: `similarity ${card.score.toFixed(2)}`,
+      metaHtml: swipeCardMeta(card),
+      originalUrl: `/photo/${card.file_id}`,
+    }),
+    onConfirm: (card) => ({
+      url: `/api/files/${card.file_id}/studios`,
+      method: 'POST',
+      body: { studio_id: studioId },
+    }),
+    // No persisted "not this studio" store: a skip just leaves the stack.
+    onUndo: (card, action) => action === 'confirm'
+      ? { url: `/api/files/${card.file_id}/studios/${studioId}`, method: 'DELETE' }
+      : null,
+    emptyStateHtml: 'No more suggestions for this studio right now.<br>'
+      + 'Assign a few more photos to it, or add a steering prompt above.',
+  });
+
+  document.addEventListener('tempsteering:change', function() { stack.reset(); });
+})();
+</script>
+{% endblock %}

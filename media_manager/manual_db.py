@@ -944,7 +944,7 @@ class ManualDB(ThreadLocalDB):
 
     def list_entity_prompts(self, kind, entity_key):
         """[{'id','prompt','polarity','created_at'}, ...] for one (kind, entity_key),
-        oldest first. kind: 'tag' | 'category' | 'set'."""
+        oldest first. kind: 'tag' | 'category' | 'set' | 'location' | 'studio'."""
         cur = self.conn.cursor()
         cur.execute('''
             SELECT id, prompt, polarity, created_at FROM entity_prompts

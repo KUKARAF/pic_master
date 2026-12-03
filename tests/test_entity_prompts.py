@@ -330,5 +330,94 @@ def test_location_dino_model_ignores_prompts(env):
     assert r.status_code == 200, r.text
 
 
+def _studio_names(client, sid, ids, qs=''):
+    r = client.post(f'/api/studios/{sid}/suggestions/next?count=10{qs}', json={'exclude': []})
+    assert r.status_code == 200, r.text
+    return _names(ids, r.json()['cards'])
+
+
+def test_studio_kind_accepted_by_prompt_api(env):
+    app, db, manual, ids, client = env
+    sid = manual.create_studio('Acme')
+    r = client.post(f'/api/prompts/studio/{sid}', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+    assert r.status_code == 200, r.text
+    assert [p['prompt'] for p in client.get(f'/api/prompts/studio/{sid}').json()] == ['anchor-positive']
+    assert manual.list_entity_prompts('studio', str(sid))[0]['prompt'] == 'anchor-positive'
+
+
+def test_studio_cold_start_ranks_from_positive_prompt_alone(env):
+    app, db, manual, ids, client = env
+    sid = manual.create_studio('Acme')   # no member files at all
+    client.post(f'/api/prompts/studio/{sid}', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+    names = _studio_names(client, sid, ids)
+    assert names[0] == 'near', names
+    assert set(names) == {'near', 'far', 'neutral'}
+
+
+def test_studio_without_members_or_prompts_returns_nothing(env):
+    app, db, manual, ids, client = env
+    sid = manual.create_studio('Acme')
+    assert _studio_names(client, sid, ids) == []
+
+
+def test_studio_negative_prompt_steers_away(env):
+    app, db, manual, ids, client = env
+    sid = manual.create_studio('Acme')
+    client.post(f'/api/prompts/studio/{sid}', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+    client.post(f'/api/prompts/studio/{sid}', json={'prompt': 'anchor-negative', 'polarity': 'negative'})
+    names = _studio_names(client, sid, ids)
+    assert names.index('far') > names.index('neutral'), names
+
+
+def test_studio_members_excluded_and_steer_centroid(env):
+    app, db, manual, ids, client = env
+    sid = manual.create_studio('Acme')
+    manual.add_file_studio(ids['far'][1], sid)           # a member: never suggested back
+    names = _studio_names(client, sid, ids)
+    assert 'far' not in names and set(names) == {'near', 'neutral'}, names
+    # with a positive prompt pointing at 'near', the member 'far' still pulls the centroid
+    client.post(f'/api/prompts/studio/{sid}', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+    assert _studio_names(client, sid, ids)[0] == 'near'
+
+
+def test_studio_prompts_survive_rename(env):
+    app, db, manual, ids, client = env
+    sid = manual.create_studio('Acme')
+    client.post(f'/api/prompts/studio/{sid}', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+    r = client.put('/api/studios/Acme', json={'name': 'Acme Films'})
+    assert r.status_code == 200, r.text
+    assert manual.get_studio(sid)['name'] == 'Acme Films'
+    assert len(client.get(f'/api/prompts/studio/{sid}').json()) == 1
+    assert _studio_names(client, sid, ids)[0] == 'near'
+
+
+def test_studio_temp_prompts_steer_without_storing(env):
+    app, db, manual, ids, client = env
+    sid = manual.create_studio('Acme')
+    assert _studio_names(client, sid, ids, '&temp_pos=anchor-positive')[0] == 'near'
+    assert _studio_names(client, sid, ids) == []         # session-only: nothing stored, no centroid
+    assert manual.list_entity_prompts('studio', str(sid)) == []
+
+
+def test_studio_dino_model_ignores_prompts(env):
+    app, db, manual, ids, client = env
+    sid = manual.create_studio('Acme')
+    client.post(f'/api/prompts/studio/{sid}', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+    r = client.post(f'/api/studios/{sid}/suggestions/next?count=10&model=dino', json={'exclude': []})
+    assert r.status_code == 200, r.text
+    assert r.json()['cards'] == []
+
+
+def test_studio_detail_page_and_routes(env):
+    app, db, manual, ids, client = env
+    sid = manual.create_studio('Acme')
+    r = client.get(f'/studios/{sid}')
+    assert r.status_code == 200, r.text
+    assert 'steering-summary' in r.text and 'data-kind="studio"' in r.text
+    assert client.get('/studios/99999').status_code == 404
+    assert client.post('/api/studios/99999/suggestions/next', json={'exclude': []}).status_code == 404
+    assert client.get('/studios').status_code == 200
+
+
 if __name__ == '__main__':
     raise SystemExit(pytest.main([__file__, '-q']))

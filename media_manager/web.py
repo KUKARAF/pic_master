@@ -8459,7 +8459,7 @@ def create_app(data_root: str) -> FastAPI:
     # positive prompt instead of needing to have already tagged one by hand.
     # ------------------------------------------------------------------
 
-    ENTITY_PROMPT_KINDS = ('tag', 'category', 'set', 'location')
+    ENTITY_PROMPT_KINDS = ('tag', 'category', 'set', 'location', 'studio')
 
     def _check_entity_prompt_kind(kind):
         if kind not in ENTITY_PROMPT_KINDS:
@@ -10651,6 +10651,72 @@ def create_app(data_root: str) -> FastAPI:
         exclude_refs = set(body.exclude)
         cards = _next_category_suggestions(category_id, count, exclude_refs, model=model,
                                              temp_pos=temp_pos, temp_neg=temp_neg)
+        return {'cards': cards}
+
+    # ------------------------------------------------------------------
+    # Studios: detail page + "suggest photos" stream. A studio is identified by its
+    # integer studios.id (stable across renames; a merge-rename deletes the old id).
+    # Its steering prompts are keyed by str(studio_id) like locations/categories.
+    # ------------------------------------------------------------------
+
+    def _studio_checksums(studio_id):
+        """Every file carrying this studio: directly assigned (file_studios) plus the
+        members of every SET under it -- the same union the studio search uses."""
+        checksums = set(manual.get_checksums_for_studio(studio_id))
+        studio = manual.get_studio(studio_id)
+        if studio is not None:
+            for s in manual.list_sets(studio=studio['name']):
+                checksums |= set(manual.get_files_by_set(s['id'], limit=1000))
+        return checksums
+
+    def _next_studio_suggestions(studio_id, count, exclude_refs, model='siglip',
+                                 temp_pos=None, temp_neg=None):
+        """Rank files that don't carry this studio yet against the centroid of the ones
+        that do, plus the studio's stored/temporary steering prompts -- the category
+        stream minus the rejection store (studios keep no per-file 'not this studio'
+        memory, so a skipped card just leaves the stack). Returns up to `count` dicts,
+        best score first: [{'ref': str, 'file_id': int, 'score': float}, ...]."""
+        if manual.get_studio(studio_id) is None:
+            return []
+        ai_all = db.get_all_ai_generated_checksums()
+        members_all = _studio_checksums(studio_id)
+        members = [c for c in members_all if c not in ai_all]
+        _check_suggest_model(model)
+        member_embeddings = _set_member_embeddings(model, [r['id'] for r in db.get_files_by_checksums(members)])
+        pos_prompts, neg_prompts = _prompt_embeddings('studio', studio_id, model, temp_pos, temp_neg)
+        if pos_prompts or neg_prompts:
+            centroid = adjusted_centroid(member_embeddings + pos_prompts, neg_prompts)
+        else:
+            centroid = mean_normalized_centroid(member_embeddings)
+        if centroid is None:
+            return []
+        pool = _topk_pool_in_space(
+            model, centroid, members_all | set(ai_all),
+            lambda items: [i for i in items if f"file:{i[0][0]}" not in exclude_refs])
+        return _attach_file_meta([
+            {'ref': f"file:{fid}", 'file_id': fid, 'score': round(score, 3)}
+            for (fid, _path, _cs), score in pool[:count]
+        ])
+
+    @app.get('/studios/{studio_id}', response_class=HTMLResponse)
+    def studio_detail_page(request: Request, studio_id: int):
+        studio = manual.get_studio(studio_id)
+        if studio is None:
+            raise HTTPException(status_code=404, detail='Studio not found')
+        return templates.TemplateResponse(request, 'studio_detail.html', {
+            'studio': studio,
+            'member_count': len(_studio_checksums(studio_id)),
+            'all_tags': manual.list_all_tags(),
+            'all_categories': _all_categories_for_nav(),
+        })
+
+    @app.post('/api/studios/{studio_id}/suggestions/next')
+    def api_next_studio_suggestions(studio_id: int, body: SwipeExcludeBody, count: int = 10,
+                                    model: str = 'siglip', temp_pos: str = '', temp_neg: str = ''):
+        if manual.get_studio(studio_id) is None:
+            raise HTTPException(status_code=404, detail='Studio not found')
+        cards = _next_studio_suggestions(studio_id, count, set(body.exclude), model=model,
+                                         temp_pos=temp_pos, temp_neg=temp_neg)
         return {'cards': cards}
 
     # ------------------------------------------------------------------

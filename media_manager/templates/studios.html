@@ -22,7 +22,8 @@
         <button type="button" class="studio-rename-btn heart-btn-inline" data-studio="{{ s.name }}"
                 title="Rename this studio everywhere (renaming to an existing studio merges them)" style="font-size:0.8em;">✏️</button>
       </div>
-      <div class="sub" style="font-size:0.78rem;">{{ s.set_count }} set(s) &nbsp;·&nbsp; {{ s.image_count }} image(s)</div>
+      <div class="sub" style="font-size:0.78rem;">{{ s.set_count }} set(s) &nbsp;·&nbsp; {{ s.image_count }} image(s)
+        {% if s.id is defined and s.id is not none %} &nbsp;·&nbsp; <a href="/studios/{{ s.id }}">suggest photos</a>{% endif %}</div>
       <div class="studio-location-section" style="margin-top:6px;">
         <div class="studio-location-list" data-studio-id="{{ sid | urlencode }}"
              style="display:flex;flex-wrap:wrap;gap:6px;">
