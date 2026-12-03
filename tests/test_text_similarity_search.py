@@ -1,8 +1,8 @@
 """Hybrid text + image-similarity search: the /photo/{id} page's 🔍 find-split
 segment (POST /api/files/{id}/text-similarity-search).
 
-"Ignore photo" checked (the default) is pure text search in the SigLIP 2 space,
-same ranking math as /api/search/siglip-text. Unchecked, the query vector blends
+"Ignore photo" checked is pure text search in the SigLIP 2 space, same ranking math
+as /api/search/siglip-text. Unchecked (the default), the query vector blends
 this photo's own whole-image embedding with the typed text's embedding via the
 standard CLIP-style combined-query trick: L2-normalize both, sum, re-normalize.
 
@@ -12,6 +12,7 @@ onto web._get_siglip_embedder for embed_text() -- same pattern as
 test_prompt_stream_files.py / test_entity_prompts.py.
 """
 import os
+import re
 
 import numpy as np
 import pytest
@@ -78,7 +79,7 @@ def env(tmp_path, monkeypatch):
     return app, db, manual, ids, TestClient(app)
 
 
-def _search(client, file_id, query='black laptop', ignore_photo=True):
+def _search(client, file_id, query='black laptop', ignore_photo=False):
     return client.post(f'/api/files/{file_id}/text-similarity-search',
                         json={'query': query, 'ignore_photo': ignore_photo})
 
@@ -89,7 +90,7 @@ def _names(results, ids):
 
 
 def test_text_only_mode_ranks_by_text_alone(env):
-    """ignore_photo=True (the default) ignores the subject's own embedding --
+    """ignore_photo=True ignores the subject's own embedding --
     'cand_text' (identical to the query vector) must beat 'cand_blend'."""
     _app, _db, _manual, ids, client = env
     r = _search(client, ids['subject'][0], ignore_photo=True)
@@ -171,6 +172,8 @@ def test_photo_page_renders_and_find_by_text_button_replaces_static_span(env):
     assert 'find-by-text-btn' in r.text
     assert 'find-by-text-form' in r.text
     assert 'find-by-text-ignore-photo' in r.text
+    # "Ignore photo" is unticked by default: the photo's own embedding is blended in.
+    assert re.search(r'id="find-by-text-ignore-photo"\s*>', r.text), 'checkbox must not be checked'
     assert 'split-seg is-static' not in r.text
 
 

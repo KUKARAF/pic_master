@@ -424,11 +424,12 @@ class PatternSearchBody(RegionSearchBody):
 
 class TextSimilaritySearchBody(BaseModel):
     """Find-split 🔍 segment: a free-text SigLIP 2 query, optionally blended with this
-    photo's own whole-image embedding. `ignore_photo=True` (the "Ignore photo" checkbox's
-    default) is pure text search; False blends in the photo's own embedding via the
-    standard CLIP-style combined-query trick: L2-normalize both vectors, sum, re-normalize."""
+    photo's own whole-image embedding. `ignore_photo=False` (the "Ignore photo" checkbox's
+    default, unticked) blends in the photo's own embedding via the standard CLIP-style
+    combined-query trick: L2-normalize both vectors, sum, re-normalize. `True` is pure
+    text search."""
     query: str
-    ignore_photo: bool = True
+    ignore_photo: bool = False
 
 
 def _gray_placeholder() -> bytes:

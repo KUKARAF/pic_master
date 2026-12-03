@@ -4558,11 +4558,11 @@
   }
 
   /* Find pill — 🔍 segment: hybrid text + image-similarity search. Click toggles a
-     small inline panel (text input + "Ignore photo" checkbox, checked by default)
+     small inline panel (text input + "Ignore photo" checkbox, unticked by default)
      under the pill; submitting posts to /api/files/{id}/text-similarity-search and
      opens the ranked matches in the same browsable watch-queue as every sibling
-     find-split segment. "Ignore photo" checked = pure text search; unchecked blends
-     in this photo's own SigLIP 2 embedding server-side. */
+     find-split segment. "Ignore photo" checked = pure text search; unchecked (the
+     default) blends in this photo's own SigLIP 2 embedding server-side. */
   const findTextBtn = document.querySelector('.find-by-text-btn');
   const findTextForm = document.getElementById('find-by-text-form');
   const findTextInput = document.getElementById('find-by-text-input');
