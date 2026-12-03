@@ -87,6 +87,7 @@
 <div id="location-model-notice" class="sub" style="display:none;margin-bottom:10px;color:#b45309;"></div>
 {# Location suggestions: cards carry a numeric place score, so auto-approve is offered too. #}
 {{ macros.swipe_controls('location', 0.65) }}
+{{ macros.group_sets_toggle('location') }}
 {{ macros.temp_steering('location', location.id, location.name) }}
 <div style="display:flex;gap:32px;align-items:flex-start;flex-wrap:wrap;">
   <div class="swipe-page" id="location-swipe-page" style="flex:1;min-width:300px;">
@@ -308,6 +309,13 @@
     isMember: function (card) { return !!(card.is_member || card.already_member || card.in_set); },
   });
 
+  // 'Group sets': candidates sharing a set become one 'set' card whose approve links the
+  // set to this location (what S does) and assigns its candidates; with it OFF the stream
+  // is exactly the per-photo one (a photo in a set still adopts its set via adoptSetOfCard).
+  const groupCtl = window.wireGroupSetsToggle({ prefix: 'location', kind: 'location',
+    onChange: function() { fetchAndLaunch(); } });
+  const setOps = window.swipeSetCardOps('location', function() { return locationId; });
+
   function fetchMoreUrl(need) {
     // Read live on every refill (not captured at launch) so flipping the
     // toggle takes effect on the next top-up, same as set_detail — no reset,
@@ -320,7 +328,7 @@
       '&avoid_existing=' + String(!avoidToggle || avoidToggle.checked) +
       '&honor_negatives=' + String(!!honorNegativesToggle && honorNegativesToggle.checked) +
       '&model=' + encodeURIComponent(currentModel) +
-      '&mask=' + String(!maskToggle || maskToggle.checked) +
+      '&mask=' + String(!maskToggle || maskToggle.checked) + groupCtl.query() +
       (window.tempSteeringQuery ? window.tempSteeringQuery() : '');
   }
 
@@ -393,6 +401,9 @@
     const names = setNames(card);
     if (!card) {
       adoptHintEl.innerHTML = '';
+    } else if (window.isSetCard(card)) {
+      adoptHintEl.innerHTML = '<strong>S</strong> / ↑ — place the whole set “' + escapeHtml(card.set_name || ('#' + card.set_id)) +
+        '” at ' + escapeHtml(locationName);
     } else if (names.length) {
       adoptHintEl.innerHTML = '<strong>S</strong> — place the whole set ' +
         names.map(function(n) { return '“' + escapeHtml(n) + '”'; }).join(' + ') +
@@ -407,6 +418,10 @@
      AND assigns this photo), so the stack is only told to move on afterwards —
      see adoptedRefs for how the follow-up confirm is kept from double-posting. */
   function adoptSetOfCard(card, skipDecide) {
+    // A grouped set card already IS "the whole set": S is just the confirm swipe
+    // (onConfirm -> bulk-decision), never the per-photo adopt-set path, so the two
+    // can't both write for the same card.
+    if (window.isSetCard(card)) { if (stackHandle && !skipDecide) stackHandle.decide('confirm'); return; }
     if (!setNames(card).length) {
       // Never silently swallow the keypress: with no set there is nothing to
       // adopt, and the fix (↑ to add just this photo) is worth spelling out.
@@ -459,6 +474,9 @@
         return fetchMoreUrl(need);
       },
       renderCard: function(card) {
+        if (window.isSetCard(card)) {
+          return window.swipeSetCardView(card, 'Place the set at <strong>' + escapeHtml(locationName) + '</strong>');
+        }
         const name = card.title || card.filename || ('photo #' + card.id);
         const names = setNames(card);
         const question = names.length
@@ -474,6 +492,14 @@
       },
       onTopCardChange: function (card) { swipeCtl.onTopCardChange(card); updateAdoptHint(card); },
       onConfirm: function(card) {
+        if (window.isSetCard(card)) {
+          const r = setOps.confirm(card);
+          // the rest of the set is settled server-side: drop any of its photos still buffered
+          stackHandle && stackHandle.drop(function(other) {
+            return !window.isSetCard(other) && (other.sets || []).some(function(s) { return s.id === card.set_id; });
+          });
+          return r;
+        }
         if (adoptedRefs[card.ref]) return null; // adopt-set already assigned it
         if (setNames(card).length) {
           // This photo is in a set — place the whole shoot here instead of
@@ -491,6 +517,7 @@
         };
       },
       onReject: function(card) {
+        if (window.isSetCard(card)) return setOps.reject(card);
         // Persisted, unlike a skip: without it the same photo would be
         // re-ranked and re-offered on every future refill forever.
         return {
@@ -499,6 +526,7 @@
         };
       },
       onUndo: function(card, action) {
+        if (window.isSetCard(card)) return setOps.undo(card, action);
         if (action === 'confirm') {
           if (adoptedRefs[card.ref]) {
             delete adoptedRefs[card.ref];

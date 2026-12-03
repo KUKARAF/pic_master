@@ -356,10 +356,11 @@ class LocationAssignBody(BaseModel):
 
 class SetBulkDecisionBody(BaseModel):
     """POST /api/sets/{set_id}/bulk-decision — a swipe on a grouped 'set' card.
-    kind 'tag' (key = label) | 'category' (key = category id); action 'confirm' |
+    kind 'tag' (key = label) | 'category' | 'studio' | 'location' (key = entity id); action 'confirm' |
     'reject' | 'undo-confirm' | 'undo-reject'. file_ids: for reject the CANDIDATE
     photos of the card; for the undo actions exactly what the original call
-    returned in applied_file_ids. Ignored for confirm (every member is approved)."""
+    returned in applied_file_ids. For confirm: ignored for tag/category (every member is
+    approved), the directly-assigned candidates for studio/location."""
     kind: str
     key: str
     action: str
@@ -8645,17 +8646,20 @@ def create_app(data_root: str) -> FastAPI:
         {'applied_file_ids': [...]} - the photos actually changed."""
         if manual.get_set(set_id) is None:
             raise HTTPException(status_code=404, detail='Set not found')
-        if body.kind not in ('tag', 'category') or body.action not in ('confirm', 'reject', 'undo-confirm', 'undo-reject'):
+        if (body.kind not in ('tag', 'category', 'studio', 'location')
+                or body.action not in ('confirm', 'reject', 'undo-confirm', 'undo-reject')):
             raise HTTPException(status_code=400, detail='Unknown kind/action')
         category_id = None
-        if body.kind == 'category':
-            if not body.key.isdigit() or manual.get_category(int(body.key)) is None:
-                raise HTTPException(status_code=404, detail='Category not found')
-            category_id = int(body.key)
+        if body.kind in ('category', 'studio', 'location'):
+            getter = {'category': manual.get_category, 'studio': manual.get_studio,
+                      'location': manual.get_location}[body.kind]
+            if not body.key.isdigit() or getter(int(body.key)) is None:
+                raise HTTPException(status_code=404, detail=f'{body.kind.capitalize()} not found')
+            category_id = int(body.key)   # the entity id for category / studio / location
         elif not body.key.strip():
             raise HTTPException(status_code=400, detail='Label must not be empty')
         rows = _eligible_set_rows(set_id)
-        if body.action == 'confirm':
+        if body.action == 'confirm' and body.kind != 'location':
             chosen = rows
         else:
             wanted = set(body.file_ids)
@@ -8664,7 +8668,30 @@ def create_app(data_root: str) -> FastAPI:
         checksums = list(by_cs)
         undo = body.action.startswith('undo-')
         negative = body.action.endswith('reject')
-        if body.kind == 'tag':
+        if body.kind == 'studio':
+            if negative:
+                return {'applied_file_ids': []}   # the studio page keeps no 'not this studio' memory
+            if undo:
+                manual.bulk_remove_file_studio(checksums, category_id)
+                done = checksums
+            else:   # per-photo file_studios rows (multi-valued; never overwrites a set's own studio)
+                done = manual.bulk_add_file_studio(checksums, category_id)
+        elif body.kind == 'location':
+            if body.action == 'confirm':
+                # the same two writes as the location page's `s` key: the set link settles
+                # every member, the candidates are also assigned directly (visible in the list)
+                manual.add_set_location(set_id, category_id)
+                done = manual.bulk_add_file_location(checksums, category_id)
+            elif body.action == 'undo-confirm':
+                manual.remove_set_location(set_id, category_id)
+                manual.bulk_remove_file_location(checksums, category_id)
+                done = checksums
+            elif body.action == 'reject':
+                done = manual.bulk_exclude_from_location(checksums, category_id)
+            else:
+                manual.bulk_remove_location_exclusion(checksums, category_id)
+                done = checksums
+        elif body.kind == 'tag':
             polarity = 'negative' if negative else 'positive'
             if undo:
                 manual.bulk_remove_whole_tag(checksums, body.key, polarity)
@@ -9613,18 +9640,40 @@ def create_app(data_root: str) -> FastAPI:
 
         passing = _topk_pool_in_space(model, centroid, member_checksum_set | excluded_checksum_set,
                                       apply_filters)
+        pool_n = max(limit * 10, GROUP_SETS_POOL) if group_sets else limit
         if exclude_ids:
             passing = [item for item in passing if item[0][0] not in exclude_ids]
-            page = passing[:limit]
+            page = passing[:pool_n]
         else:
-            page = passing[offset:offset + limit]
+            page = passing[offset:offset + pool_n]
 
         rows = [(fid, path, True, cs) for (fid, path, cs), _score in page]
         scores_map = {fid: round(score, 3) for (fid, _path, _cs), score in page}
         cards = _enrich_rows(rows, scores=scores_map)
         for card in cards:
             card['ref'] = str(card['id'])
-        return cards
+        return _group_location_cards(cards, limit, exclude_refs) if group_sets else cards
+
+    def _group_location_cards(cards, count, exclude_refs):
+        """'Group sets' for the location stream. Location cards are _enrich_rows dicts
+        keyed `id` (not `file_id`); individual ones are returned untouched, set cards
+        get `id` = their representative photo so page code keyed on card.id keeps working."""
+        for c in cards:
+            c['file_id'] = c['id']
+        out = _group_cards_by_set(cards, count + len(cards), exclude_refs)
+        # The place model ranks by an adjusted value, not by the displayed `score`, so
+        # keep the pool's own order: a set card sits where its best-ranked candidate was.
+        pos = {c['file_id']: i for i, c in enumerate(cards)}
+        def rank(c):
+            return min(pos[f] for f in c['candidate_file_ids']) if c.get('kind') == 'set' else pos[c['file_id']]
+        out.sort(key=rank)
+        out = out[:count]
+        for c in out:
+            if c.get('kind') == 'set':
+                c['id'] = c['file_id']
+            else:
+                c.pop('file_id', None)
+        return out
 
     # Legacy bar (see SET_SUGGEST_THRESHOLD; accepted and ignored): the ranking is
     # image-image similarity to photos already placed here, i.e. "this looks
@@ -9698,7 +9747,7 @@ def create_app(data_root: str) -> FastAPI:
     def _find_similar_files_for_location(location_id, threshold, limit=12, offset=0, exclude_ids=None,
                                           avoid_existing=True, honor_negatives=True, background=True,
                                           model='place', info=None, mask=True, mask_wait=None,
-                                          temp_pos=None, temp_neg=None):
+                                          temp_pos=None, temp_neg=None, group_sets=False, exclude_refs=()):
         """Images not yet at this location whose embedding is close to the
         centroid of the ones that are — "photos probably taken at this place".
         Deliberately the same centroid math as _find_similar_files_for_set (see
@@ -9726,7 +9775,9 @@ def create_app(data_root: str) -> FastAPI:
         space with its own Rocchio-adjusted centroid; a space with no member embeddings is
         dropped and the other carries the ranking. combined/siglip/dino skip the absolute
         threshold (top SET_SUGGEST_TOPK pool, stills remapped to their video) and IGNORE
-        `background`. `info`, when a dict, receives {'mode':
+        `background`. `group_sets` collapses candidates sharing a set into one 'set' card
+        (_group_cards_by_set; `exclude_refs` = refs the client already decided).
+        `info`, when a dict, receives {'mode':
         'whole', 'model', 'threshold_applied', 'background_applied',
         'coverage', 'model_missing'}."""
 
@@ -9777,18 +9828,19 @@ def create_app(data_root: str) -> FastAPI:
                     why_by_cs.setdefault(video_cs, why_by_cs[still_cs])
             if model == 'place' and mask and passing and LOCATION_MASK_ENABLED:
                 passing = _place_stage2(passing, fids, rank, member_ids, excluded_ids, why_by_cs, info, mask_wait)
+            pool_n = max(limit * 10, GROUP_SETS_POOL) if group_sets else limit
             if exclude_ids:
                 passing = [item for item in passing if item[0][0] not in exclude_ids]
-                page = passing[:limit]
+                page = passing[:pool_n]
             else:
-                page = passing[offset:offset + limit]
+                page = passing[offset:offset + pool_n]
             cards = _enrich_rows([(fid, path, True, cs) for (fid, path, cs), _score in page],
                                  scores={fid: round(score, 3) for (fid, _p, _cs), score in page})
             for card in cards:
                 card['ref'] = str(card['id'])
                 if place_why and card.get('checksum') in why_by_cs:
                     card['why'] = why_by_cs[card['checksum']]
-            return cards
+            return _group_location_cards(cards, limit, exclude_refs) if group_sets else cards
 
         member_embeddings = _set_member_embeddings(model, member_ids)
         if info is not None:
@@ -9816,18 +9868,40 @@ def create_app(data_root: str) -> FastAPI:
         passing = _topk_pool_in_space(
             model, centroid, set(member_checksums) | excluded_checksum_set | set(set_settled_checksums),
             lambda items: [i for i in items if i[0][2] not in placed_anywhere] if avoid_existing else items)
+        pool_n = max(limit * 10, GROUP_SETS_POOL) if group_sets else limit
         if exclude_ids:
             passing = [item for item in passing if item[0][0] not in exclude_ids]
-            page = passing[:limit]
+            page = passing[:pool_n]
         else:
-            page = passing[offset:offset + limit]
+            page = passing[offset:offset + pool_n]
 
         rows = [(fid, path, True, cs) for (fid, path, cs), _score in page]
         scores_map = {fid: round(score, 3) for (fid, _path, _cs), score in page}
         cards = _enrich_rows(rows, scores=scores_map)
         for card in cards:
             card['ref'] = str(card['id'])
-        return cards
+        return _group_location_cards(cards, limit, exclude_refs) if group_sets else cards
+
+    def _group_location_cards(cards, count, exclude_refs):
+        """'Group sets' for the location stream. Location cards are _enrich_rows dicts
+        keyed `id` (not `file_id`); individual ones are returned untouched, set cards
+        get `id` = their representative photo so page code keyed on card.id keeps working."""
+        for c in cards:
+            c['file_id'] = c['id']
+        out = _group_cards_by_set(cards, count + len(cards), exclude_refs)
+        # The place model ranks by an adjusted value, not by the displayed `score`, so
+        # keep the pool's own order: a set card sits where its best-ranked candidate was.
+        pos = {c['file_id']: i for i, c in enumerate(cards)}
+        def rank(c):
+            return min(pos[f] for f in c['candidate_file_ids']) if c.get('kind') == 'set' else pos[c['file_id']]
+        out.sort(key=rank)
+        out = out[:count]
+        for c in out:
+            if c.get('kind') == 'set':
+                c['id'] = c['file_id']
+            else:
+                c.pop('file_id', None)
+        return out
 
     def _find_best_sets_for_file(file_id, checksum, threshold=SET_SUGGEST_THRESHOLD, limit=3, set_ids=None,
                                  model='siglip'):
@@ -10822,7 +10896,7 @@ def create_app(data_root: str) -> FastAPI:
         return checksums
 
     def _next_studio_suggestions(studio_id, count, exclude_refs, model='siglip',
-                                 temp_pos=None, temp_neg=None):
+                                 temp_pos=None, temp_neg=None, group_sets=False):
         """Rank files that don't carry this studio yet against the centroid of the ones
         that do, plus the studio's stored/temporary steering prompts -- the category
         stream minus the rejection store (studios keep no per-file 'not this studio'
@@ -10845,10 +10919,11 @@ def create_app(data_root: str) -> FastAPI:
         pool = _topk_pool_in_space(
             model, centroid, members_all | set(ai_all),
             lambda items: [i for i in items if f"file:{i[0][0]}" not in exclude_refs])
-        return _attach_file_meta([
-            {'ref': f"file:{fid}", 'file_id': fid, 'score': round(score, 3)}
-            for (fid, _path, _cs), score in pool[:count]
-        ])
+        raw = [{'ref': f"file:{fid}", 'file_id': fid, 'score': round(score, 3)}
+               for (fid, _path, _cs), score in pool]
+        if group_sets:
+            return _attach_file_meta(_group_cards_by_set(raw, count, exclude_refs))
+        return _attach_file_meta(raw[:count])
 
     @app.get('/studios/{studio_id}', response_class=HTMLResponse)
     def studio_detail_page(request: Request, studio_id: int):
@@ -10864,11 +10939,12 @@ def create_app(data_root: str) -> FastAPI:
 
     @app.post('/api/studios/{studio_id}/suggestions/next')
     def api_next_studio_suggestions(studio_id: int, body: SwipeExcludeBody, count: int = 10,
-                                    model: str = 'siglip', temp_pos: str = '', temp_neg: str = ''):
+                                    model: str = 'siglip', temp_pos: str = '', temp_neg: str = '',
+                                    group_sets: bool = True):
         if manual.get_studio(studio_id) is None:
             raise HTTPException(status_code=404, detail='Studio not found')
         cards = _next_studio_suggestions(studio_id, count, set(body.exclude), model=model,
-                                         temp_pos=temp_pos, temp_neg=temp_neg)
+                                         temp_pos=temp_pos, temp_neg=temp_neg, group_sets=group_sets)
         return {'cards': cards}
 
     # ------------------------------------------------------------------
@@ -11003,7 +11079,7 @@ def create_app(data_root: str) -> FastAPI:
                                         honor_negatives: bool = True, background: bool = True,
                                         model: str = 'place', mask: bool = True,
                                         mask_wait: Optional[float] = None,
-                                        temp_pos: str = '', temp_neg: str = ''):
+                                        temp_pos: str = '', temp_neg: str = '', group_sets: bool = True):
         if manual.get_location(location_id) is None:
             raise HTTPException(status_code=404, detail='Location not found')
         _check_suggest_model(model, LOCATION_SUGGEST_MODELS)
@@ -11016,7 +11092,8 @@ def create_app(data_root: str) -> FastAPI:
                                                     honor_negatives=honor_negatives, background=background,
                                                     model=model, info=info, mask=mask,
                                                     mask_wait=None if mask_wait is None else max(0.0, min(60.0, mask_wait)),
-                                                    temp_pos=temp_pos, temp_neg=temp_neg)
+                                                    temp_pos=temp_pos, temp_neg=temp_neg,
+                                                    group_sets=group_sets, exclude_refs=body.exclude)
         # Dual key for the same reason api_similar_files_for_set has one: 'cards'
         # is what swipe-core.js's fetchMoreUrl contract reads. `mode` says whether the
         # background-tile ranking ran or it fell back to whole images.

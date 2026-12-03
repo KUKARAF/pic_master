@@ -486,7 +486,7 @@
   };
 
   // Network side of a set card's swipe: POST /api/sets/{id}/bulk-decision.
-  // ops = swipeSetCardOps('tag'|'category', () => labelOrCategoryId). Each returns null
+  // ops = swipeSetCardOps('tag'|'category'|'studio'|'location', () => labelOrEntityId). Each returns null
   // so a page can `return isSetCard(card) ? ops.confirm(card) : <individual request>`
   // (the stack then sends nothing itself). The photos actually changed are kept on the
   // card so undo reverses exactly those (reject only ever touches the card's CANDIDATES).
@@ -500,7 +500,7 @@
         .catch(function (e) { if (window.showToast) showToast('Set action failed: ' + e.message); return []; });
     }
     return {
-      confirm: function (card) { card.__bulk = post(card, 'confirm'); return null; },
+      confirm: function (card) { card.__bulk = post(card, 'confirm', card.candidate_file_ids); return null; },
       reject: function (card) { card.__bulk = post(card, 'reject', card.candidate_file_ids); return null; },
       undo: function (card, action) {
         (card.__bulk || Promise.resolve([])).then(function (ids) { return post(card, 'undo-' + action, ids); });

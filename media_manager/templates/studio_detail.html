@@ -24,6 +24,7 @@
 
 {# Studio suggestions: cards carry a numeric similarity score, so auto-approve is offered too. #}
 {{ macros.swipe_controls('studio', 0.65) }}
+{{ macros.group_sets_toggle('studio') }}
 <div class="swipe-page">
   <div class="swipe-stack-wrap" id="studio-swipe-stack"></div>
   <div class="swipe-controls">
@@ -50,6 +51,14 @@
     isMember: function (card) { return !!(card.is_member || card.already_member || card.in_set); },
   });
 
+  // 'Group sets': candidates sharing a set become one 'set' card. Approving it assigns
+  // the studio to every photo of the set (per-photo file_studios rows, exactly what the
+  // individual approve writes; the set's own studio field is NOT touched). Skipping a set
+  // card records nothing, like skipping a photo here.
+  const groupCtl = window.wireGroupSetsToggle({ prefix: 'studio', kind: 'studio',
+    onChange: function() { if (stack) stack.reset(); } });
+  const setOps = window.swipeSetCardOps('studio', function() { return studioId; });
+
   const stack = window.initSwipeStack({
     stackElId: 'studio-swipe-stack',
     confirmBtnId: 'studio-swipe-confirm-btn',
@@ -58,21 +67,24 @@
     bufferSize: swipeCtl.bufferSize(),
     onTopCardChange: swipeCtl.onTopCardChange,
     fetchMoreUrl: (excludeSet, biasKey, biasAction, need) =>
-      `/api/studios/${studioId}/suggestions/next?count=${need || 10}${window.tempSteeringQuery ? window.tempSteeringQuery() : ''}`,
-    renderCard: (card) => ({
+      `/api/studios/${studioId}/suggestions/next?count=${need || 10}${groupCtl.query()}${window.tempSteeringQuery ? window.tempSteeringQuery() : ''}`,
+    biasKeyFor: (card) => String(card.file_id),
+    renderCard: (card) => window.isSetCard(card)
+      ? window.swipeSetCardView(card, `Assign studio <strong>${escapeHtml(studioName)}</strong> to each photo`)
+      : ({
       imageUrl: `/thumb/${card.file_id}`,
       questionHtml: `Is this from <strong>${escapeHtml(studioName)}</strong>?`,
       scoreText: `similarity ${card.score.toFixed(2)}`,
       metaHtml: swipeCardMeta(card),
       originalUrl: `/photo/${card.file_id}`,
     }),
-    onConfirm: (card) => ({
+    onConfirm: (card) => window.isSetCard(card) ? setOps.confirm(card) : ({
       url: `/api/files/${card.file_id}/studios`,
       method: 'POST',
       body: { studio_id: studioId },
     }),
     // No persisted "not this studio" store: a skip just leaves the stack.
-    onUndo: (card, action) => action === 'confirm'
+    onUndo: (card, action) => window.isSetCard(card) ? setOps.undo(card, action) : action === 'confirm'
       ? { url: `/api/files/${card.file_id}/studios/${studioId}`, method: 'DELETE' }
       : null,
     emptyStateHtml: 'No more suggestions for this studio right now.<br>'

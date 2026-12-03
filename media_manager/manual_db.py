@@ -2684,6 +2684,58 @@ class ManualDB(ThreadLocalDB):
         if not exclude:
             self._bump_if_ai_category(category_id)
 
+    def _bulk_insert_new(self, table, col, key, checksums):
+        """INSERT the (checksum, key) pairs not already in `table` (one commit) and
+        return the checksums actually written, so an undo can reverse exactly those."""
+        checksums = list(dict.fromkeys(checksums))
+        if not checksums:
+            return []
+        cur = self.conn.cursor()
+        have = set()
+        for chunk in self._chunked(checksums):
+            ph = ','.join('?' for _ in chunk)
+            cur.execute(f'SELECT checksum FROM {table} WHERE {col} = ? AND checksum IN ({ph})', (key, *chunk))
+            have.update(r[0] for r in cur.fetchall())
+        todo = [c for c in checksums if c not in have]
+        now = int(time.time())
+        cur.executemany(f'INSERT OR IGNORE INTO {table} (checksum, {col}, created_at) VALUES (?, ?, ?)',
+                        [(c, key, now) for c in todo])
+        self.conn.commit()
+        return todo
+
+    def _bulk_delete(self, table, col, key, checksums):
+        checksums = list(checksums)
+        if not checksums:
+            return
+        cur = self.conn.cursor()
+        for chunk in self._chunked(checksums):
+            ph = ','.join('?' for _ in chunk)
+            cur.execute(f'DELETE FROM {table} WHERE {col} = ? AND checksum IN ({ph})', (key, *chunk))
+        self.conn.commit()
+
+    def bulk_add_file_studio(self, checksums, studio_id):
+        """file_studios row (what the studio page's per-photo approve writes) for every
+        checksum lacking it; returns the checksums written."""
+        return self._bulk_insert_new('file_studios', 'studio_id', studio_id, checksums)
+
+    def bulk_remove_file_studio(self, checksums, studio_id):
+        self._bulk_delete('file_studios', 'studio_id', studio_id, checksums)
+
+    def bulk_add_file_location(self, checksums, location_id):
+        """file_locations row for every checksum lacking it; returns those written."""
+        return self._bulk_insert_new('file_locations', 'location_id', location_id, checksums)
+
+    def bulk_remove_file_location(self, checksums, location_id):
+        self._bulk_delete('file_locations', 'location_id', location_id, checksums)
+
+    def bulk_exclude_from_location(self, checksums, location_id):
+        """'Not this place' (the location page's reject) for every checksum lacking one;
+        returns those written."""
+        return self._bulk_insert_new('file_location_exclusions', 'location_id', location_id, checksums)
+
+    def bulk_remove_location_exclusion(self, checksums, location_id):
+        self._bulk_delete('file_location_exclusions', 'location_id', location_id, checksums)
+
     # ------------------------------------------------------------------
     # Categories
     # ------------------------------------------------------------------
