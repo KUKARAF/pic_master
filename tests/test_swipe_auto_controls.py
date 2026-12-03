@@ -28,7 +28,9 @@ def test_macro_renders_both_controls_off_by_default():
 
 
 @pytest.mark.parametrize('page,prefix', [('search.html', 'tag'), ('set_detail.html', 'set'),
-                                         ('category_detail.html', 'category')])
+                                         ('category_detail.html', 'category'),
+                                         ('location_detail.html', 'location'),
+                                         ('studio_detail.html', 'studio')])
 def test_pages_use_shared_controls(page, prefix):
     src = (TEMPLATES / page).read_text()
     assert f"macros.swipe_controls('{prefix}', 0.65)" in src
@@ -36,7 +38,8 @@ def test_pages_use_shared_controls(page, prefix):
     assert 'swipeCtl.onTopCardChange' in src and 'swipeCtl.bufferSize()' in src
 
 
-@pytest.mark.parametrize('page', ['search.html', 'set_detail.html', 'category_detail.html'])
+@pytest.mark.parametrize('page', ['search.html', 'set_detail.html', 'category_detail.html',
+                                  'location_detail.html', 'studio_detail.html'])
 def test_pages_render_via_jinja_parse(page):
     jinja2.Environment(loader=jinja2.FileSystemLoader(str(TEMPLATES))).get_template(page)
 

@@ -22,6 +22,8 @@
   Suggested photos for this studio
 </div>
 
+{# Studio suggestions: cards carry a numeric similarity score, so auto-approve is offered too. #}
+{{ macros.swipe_controls('studio', 0.65) }}
 <div class="swipe-page">
   <div class="swipe-stack-wrap" id="studio-swipe-stack"></div>
   <div class="swipe-controls">
@@ -40,11 +42,21 @@
   const studioId = {{ studio.id }};
   const studioName = {{ studio.name | tojson }};
 
+  // Buffer size + auto-approve: shared helper (see _macros.html swipe_controls).
+  // approve defaults to getStack().decide('confirm') = the manual swipe-up path.
+  const swipeCtl = window.wireSwipeAutoControls({
+    prefix: 'studio', kind: 'studio', defaultThreshold: 0.65,
+    getStack: function () { return stack; },
+    isMember: function (card) { return !!(card.is_member || card.already_member || card.in_set); },
+  });
+
   const stack = window.initSwipeStack({
     stackElId: 'studio-swipe-stack',
     confirmBtnId: 'studio-swipe-confirm-btn',
     rejectBtnId: 'studio-swipe-reject-btn',
     initialCards: [],
+    bufferSize: swipeCtl.bufferSize(),
+    onTopCardChange: swipeCtl.onTopCardChange,
     fetchMoreUrl: (excludeSet, biasKey, biasAction, need) =>
       `/api/studios/${studioId}/suggestions/next?count=${need || 10}${window.tempSteeringQuery ? window.tempSteeringQuery() : ''}`,
     renderCard: (card) => ({

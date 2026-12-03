@@ -85,12 +85,8 @@
   </select>
 </label>
 <div id="location-model-notice" class="sub" style="display:none;margin-bottom:10px;color:#b45309;"></div>
-<label class="sub" style="display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
-  Keep searching until
-  <input type="range" id="location-buffer-size-slider" min="10" max="200" step="10" value="10">
-  <span id="location-buffer-size-value">10</span>
-  are found
-</label>
+{# Location suggestions: cards carry a numeric place score, so auto-approve is offered too. #}
+{{ macros.swipe_controls('location', 0.65) }}
 {{ macros.temp_steering('location', location.id, location.name) }}
 <div style="display:flex;gap:32px;align-items:flex-start;flex-wrap:wrap;">
   <div class="swipe-page" id="location-swipe-page" style="flex:1;min-width:300px;">
@@ -301,12 +297,16 @@
   // /api/files/{id}/locations exactly as it would have.
   const adoptedRefs = Object.create(null);
 
-  // Wired once, against a proxy rather than the live handle, because
-  // launchStack() can re-run (threshold expand) while the slider itself is
-  // static page markup — otherwise each relaunch would add another listener.
-  wireBufferSizeSlider({
-    setBufferSize: function(n) { if (stackHandle) stackHandle.setBufferSize(n); },
-  }, 'location-buffer-size-slider', 'location-buffer-size-value');
+  // Buffer size + auto-approve: shared helper (see _macros.html swipe_controls).
+  // Wired once; getStack() always returns the current handle, so relaunches
+  // (threshold expand, model change) stay correct. approve defaults to
+  // getStack().decide('confirm') — exactly a manual swipe-up, so a card in a
+  // set is placed as a whole shoot via onConfirm/adoptSetOfCard.
+  const swipeCtl = window.wireSwipeAutoControls({
+    prefix: 'location', kind: 'location', defaultThreshold: 0.65,
+    getStack: function () { return stackHandle; },
+    isMember: function (card) { return !!(card.is_member || card.already_member || card.in_set); },
+  });
 
   function fetchMoreUrl(need) {
     // Read live on every refill (not captured at launch) so flipping the
@@ -451,11 +451,10 @@
   }
 
   function launchStack(initialCards) {
-    const bufferSizeSlider = document.getElementById('location-buffer-size-slider');
     stackHandle = initSwipeStack({
       stackElId: 'location-swipe-stack',
       initialCards: initialCards,
-      bufferSize: bufferSizeSlider ? parseInt(bufferSizeSlider.value, 10) : 10,
+      bufferSize: swipeCtl.bufferSize(),
       fetchMoreUrl: function(known, biasKey, biasAction, need) {
         return fetchMoreUrl(need);
       },
@@ -473,7 +472,7 @@
           originalUrl: '/photo/' + card.id,
         };
       },
-      onTopCardChange: updateAdoptHint,
+      onTopCardChange: function (card) { swipeCtl.onTopCardChange(card); updateAdoptHint(card); },
       onConfirm: function(card) {
         if (adoptedRefs[card.ref]) return null; // adopt-set already assigned it
         if (setNames(card).length) {
