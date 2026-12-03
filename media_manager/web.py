@@ -2792,7 +2792,8 @@ def create_app(data_root: str) -> FastAPI:
     @app.get('/files', response_class=HTMLResponse)
     @app.get('/files/{subpath:path}', response_class=HTMLResponse)
     def files_page(request: Request, subpath: str = '',
-                   hide_with_face: bool = False, hide_with_set: bool = False):
+                   hide_with_face: bool = False, hide_with_set: bool = False,
+                   q: str = ''):
         """Browse the library as a folder tree. `subpath` (via the {path} converter,
         so it may contain slashes) is the current folder relative to data_root; ''
         is the root. `fm` is the file manager listing (see fm_listing / GET
@@ -2804,7 +2805,69 @@ def create_app(data_root: str) -> FastAPI:
         has at least one face (auto-detected in media.db OR named/hand-drawn in
         manual.db), and/or any file that belongs to at least one set. The two
         library-wide checksum sets are fetched once and filtered in-memory — same
-        shape as the /unloved feed's exclusion filter, no per-file queries."""
+        shape as the /unloved feed's exclusion filter, no per-file queries.
+
+        ?q= switches the page from folder browsing to a library-wide regex
+        search over full relative paths (db.search_by_path_regex — see its
+        docstring for why the match runs in Python, not SQL). The search is
+        deliberately NOT scoped to subpath (a match anywhere is what you're
+        after) and the fm listing is skipped entirely: no scandir, no rollups
+        for a query that ignores the folder. The two toolbar filters apply to
+        the matches via the same in-memory checksum sets, so the toggles keep
+        meaning exactly what they say in either mode. A bad regex renders this
+        same page with an error box instead of a 500 — the pattern is free-form
+        user input, so a typo must be recoverable from. cap+1 rows are fetched
+        so search_truncated can tell 'exactly cap matches' from 'cap and more'.
+"""
+        cap = 500
+        search_query = q.strip() or None
+        if search_query:
+            search_error, results, truncated = None, [], False
+            try:
+                rows = db.search_by_path_regex(search_query, limit=cap + 1)
+            except ValueError as exc:
+                search_error = str(exc)
+            else:
+                truncated = len(rows) > cap
+                rows = rows[:cap]
+                if hide_with_face or hide_with_set:
+                    # Same drop sets as fm_listing (one query each, filtered in
+                    # memory) — kept identical so a toggle behaves the same in
+                    # search mode as in folder mode.
+                    drop = set()
+                    if hide_with_face:
+                        drop |= db.get_all_checksums_with_face() | manual.get_all_checksums_with_named_face()
+                    if hide_with_set:
+                        drop |= manual.get_all_set_member_checksums()
+                    rows = [r for r in rows if r[2] not in drop]
+                # Dedup by file_id: any of a file's tracked paths may match, but
+                # the grid shows a file once (first matching row wins) — the
+                # folder grid below dedups fm['files'] the same way.
+                seen_ids = set()
+                deduped = []
+                for row in rows:
+                    if row[0] not in seen_ids:
+                        seen_ids.add(row[0])
+                        deduped.append(row)
+                # _enrich_rows: the shared card builder, so the search grid
+                # renders identically to every other grid (tags/sets/people/
+                # favorite/title badges included).
+                results = _enrich_rows([(fid, path, False, cs)
+                                        for fid, path, cs in deduped])
+            return templates.TemplateResponse(request, 'files.html', {
+                'folder': subpath.strip('/'),
+                'subfolders': [],
+                'files': [],
+                'fm': None,
+                'hide_with_face': hide_with_face,
+                'hide_with_set': hide_with_set,
+                'all_tags': manual.list_all_tags(),
+                'all_categories': _all_categories_for_nav(),
+                'search_query': search_query,
+                'search_results': results,
+                'search_error': search_error,
+                'search_truncated': truncated,
+            })
         fm = fm_listing(subpath.strip('/'), hide_with_face=hide_with_face,
                         hide_with_set=hide_with_set)
         seen = set()
@@ -2825,6 +2888,12 @@ def create_app(data_root: str) -> FastAPI:
             'hide_with_set': hide_with_set,
             'all_tags': manual.list_all_tags(),
             'all_categories': _all_categories_for_nav(),
+            # Search keys are always passed (empty when browsing) so files.html
+            # branches on them without undefined-name gymnastics.
+            'search_query': None,
+            'search_results': [],
+            'search_error': None,
+            'search_truncated': False,
         })
 
     UPLOAD_CHUNK = 1 << 20
@@ -7649,7 +7718,38 @@ def create_app(data_root: str) -> FastAPI:
     # ------------------------------------------------------------------
 
     @app.get('/api/files')
-    def api_list_files(limit: int = 100, offset: int = 0):
+    def api_list_files(limit: int = 100, offset: int = 0, q: str = ''):
+        """Tracked files as JSON. Without q: the gallery-style page (limit/
+        offset over list_files_with_embedding_flag). With q: a regex over full
+        relative paths (search_by_path_regex), same item shape (id, path,
+        has_embedding, tags), deduped by file_id so one file is one item even
+        when several of its tracked paths match — offset is ignored in search
+        mode (the match order is not stable, so pages would overlap/skip).
+        A malformed regex is a 400 with the engine's message, not a 500: the
+        pattern is a client-supplied parameter like any other."""
+        if q.strip():
+            try:
+                rows = db.search_by_path_regex(q.strip(), limit=limit)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            seen_ids = set()
+            deduped = []
+            for row in rows:
+                if row[0] not in seen_ids:
+                    seen_ids.add(row[0])
+                    deduped.append(row)
+            # has_embedding with the same meaning as the browse branch: a
+            # primary (frame_index=0) siglip row exists — one chunked lookup,
+            # not a query per file.
+            have_emb = {r[0] for r in db.get_space_embeddings_for_files(
+                'siglip', [row[0] for row in deduped])}
+            tag_map = manual.list_tags_for_checksums([row[2] for row in deduped])
+            return [{
+                'id': file_id,
+                'path': path,
+                'has_embedding': file_id in have_emb,
+                'tags': tag_map.get(checksum, []),
+            } for file_id, path, checksum in deduped]
         rows = db.list_files_with_embedding_flag(limit=limit, offset=offset)
         tag_map = manual.list_tags_for_checksums([row[3] for row in rows])
         result = []

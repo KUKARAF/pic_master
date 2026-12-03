@@ -47,7 +47,7 @@
 </div>
 
 {# Listing filters — server-side, reload with ?hide_with_face / ?hide_with_set. #}
-<div class="sub" style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:18px;">
+<div class="sub" style="display:flex;gap:16px;flex-wrap:wrap;align-items:center;margin-bottom:18px;">
   <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
     <input type="checkbox" id="hide-with-face" {% if hide_with_face %}checked{% endif %}>
     Hide with face
@@ -56,9 +56,65 @@
     <input type="checkbox" id="hide-with-set" {% if hide_with_set %}checked{% endif %}>
     Hide with set
   </label>
+  {# Path regex search — GET so results are bookmarkable/shareable. Unchecked
+     checkboxes do not submit, so the two hide toggles ride along as hidden
+     inputs (the toggles' own JS starts from window.location.search, so q is
+     preserved in the other direction too). #}
+  <form action="/files" method="get" style="display:inline-flex;align-items:center;gap:6px;margin-left:auto;flex-wrap:wrap;">
+    {% if hide_with_face %}<input type="hidden" name="hide_with_face" value="1">{% endif %}
+    {% if hide_with_set %}<input type="hidden" name="hide_with_set" value="1">{% endif %}
+    <input type="search" name="q" value="{{ search_query or '' }}" placeholder="Search paths (regex, e.g. 2023/.*\.jpg)"
+           style="padding:6px 8px;min-width:230px;" spellcheck="false"
+           title="Case-insensitive regex over the whole library's full relative paths — matches show where they live, not just their names">
+    <button type="submit" class="btn-similar" style="text-decoration:none;" title="Run the search">🔍 Search</button>
+    {% if search_query %}
+    <a href="/files{% if hide_with_face or hide_with_set %}?{% endif %}{% if hide_with_face %}hide_with_face=1{% endif %}{% if hide_with_face and hide_with_set %}&{% endif %}{% if hide_with_set %}hide_with_set=1{% endif %}"
+       class="btn-similar" style="text-decoration:none;" title="Clear the search, back to the folder listing">✕ Clear</a>
+    {% endif %}
+  </form>
 </div>
 
-{% if fm %}
+{% if search_error %}
+{# The regex didn't compile — friendly box, not a 500; the pattern is echoed
+   back (autoescaped) so users can see exactly what was rejected. #}
+<div class="alert" style="margin-bottom:18px;">
+  <strong>Invalid search pattern</strong> — {{ search_error }}.<br>
+  <span class="sub">Try a simpler regex, or <a href="/files">clear the search</a>.</span>
+</div>
+{% elif search_query %}
+{# ================= Path-regex search results (whole library, any folder) =================
+   Matched cards use the standard macros.card so tags/sets/people badges behave
+   exactly as in every other grid; each card carries a path strip so you can see
+   WHERE the match lives — the folder part links back into the folder browser. #}
+<div class="section-title" style="margin:22px 0 10px;">
+  Search: {{ search_query }} <span class="sub">({{ search_results | length }} match{{ '' if search_results | length == 1 else 'es' }})</span>
+</div>
+{% if search_results %}
+<div class="grid" data-queue-source="Search: {{ search_query }}">
+  {% for f in search_results %}
+  {# Plain wrapper, NOT .card: macros.card already renders the card (and its
+     data-file-id for the photo queue) — nesting another .card would double the
+     border/padding. The path strip above the card is the "where does this
+     match live" affordance the folder browser normally gives via the tree. #}
+  {% set folder_part = f.path.rsplit('/', 1)[0] if '/' in f.path else '' %}
+  <div style="min-width:0;">
+    <a class="sub" style="font-size:12px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 2px 2px;"
+       href="/files/{{ folder_part | urlencode }}"
+       title="Open the folder this match lives in — {{ f.path }}">{{ f.path }}</a>
+    {{ macros.card(f) }}
+  </div>
+  {% endfor %}
+</div>
+{% if search_truncated %}
+<div class="sub" style="margin-top:12px;">Showing the first {{ search_results | length }} matches — refine the pattern to narrow it down.</div>
+{% endif %}
+{% else %}
+<div class="empty-state">
+  <div class="icon">🔍</div>
+  <p>No paths match that pattern.</p>
+</div>
+{% endif %}
+{% elif fm %}
 {# ================= File manager (all files on disk, colour-coded by state) =================
    Colour is never the only signal: every tile/chip also carries the state as text. #}
 {% set fm_states = [

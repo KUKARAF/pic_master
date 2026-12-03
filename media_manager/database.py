@@ -3,6 +3,7 @@ Database schema and operations for media management.
 """
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -2120,6 +2121,51 @@ class Database(ThreadLocalDB):
             LIMIT ?
         ''', (f'%{query}%', limit))
         return cursor.fetchall()
+
+    def search_by_path_regex(self, pattern, limit=500):
+        '''
+        Return (file_id, path, checksum) rows where the FULL relative path (any
+        of a file's tracked paths) matches `pattern` as a case-insensitive
+        Python regex — the /files page's ?q= search. Raises ValueError with
+        the regex engine's own message for a malformed pattern so callers
+        render a friendly error instead of a 500.
+
+        A regex can't be pushed into SQLite's LIKE/GLOB (no ICU regexp
+        function) and can't use idx_file_paths_path either: a B-tree only
+        serves prefix/range rewrites, and a mid-path pattern is neither, so
+        even the equivalent LIKE plan is a full scan. This is therefore a
+        deliberate Python-side re scan over the joined rows — one pass, no
+        per-row queries, fine at this library scale.
+
+        file_paths is joined to files directly (NOT through files_with_path)
+        for the reason find_files_under_folder documents below: that view
+        resolves each file's *primary* path via a per-row correlated
+        subquery, forcing SQLite to evaluate every file in the library
+        before any filter could apply — and a file whose duplicate copy
+        matches would be missed when its primary path doesn't. Here any of
+        a file's paths may match, so a file with two matching paths yields
+        two rows; dedup by file_id is the caller's job.
+        '''
+        try:
+            compiled = re.compile(pattern, re.IGNORECASE)
+        except re.error as exc:
+            # Surface the engine's own text ('missing ), unterminated
+            # subpattern' and friends) so the UI can say exactly what is wrong.
+            raise ValueError(f'Invalid regex: {exc}')
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            SELECT fp.file_id, fp.path, f.checksum
+            FROM file_paths fp
+            JOIN files f ON f.id = fp.file_id
+            WHERE f.hidden = 0
+        ''')
+        out = []
+        for file_id, path, checksum in cursor.fetchall():
+            if compiled.search(path):
+                out.append((file_id, path, checksum))
+                if len(out) >= limit:
+                    break
+        return out
 
     def find_files_under_folder(self, folder_path):
         """
