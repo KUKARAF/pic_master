@@ -1289,14 +1289,23 @@ class RemoteAgeEstimator:
         # MiVOLO's per-call subprocess caps at 120s on the worker, plus the image
         # upload; give the round-trip generous headroom (first run also downloads
         # weights on the worker — that first estimate may need a retry).
-        resp = self.client.request(
-            worker_protocol.PATH_ESTIMATE_AGE,
-            {"name": basename, "image": image_bytes,
-             "faces": [{"face_ref": fc["ref"], "bbox": [float(v) for v in fc["bbox"]]}
-                       for fc in faces],
-             "bodies": [{"face_ref": b["ref"], "bbox": [float(v) for v in b["bbox"]]}
-                        for b in bodies]},
-            timeout=200)
+        try:
+            resp = self.client.request(
+                worker_protocol.PATH_ESTIMATE_AGE,
+                {"name": basename, "image": image_bytes,
+                 "faces": [{"face_ref": fc["ref"], "bbox": [float(v) for v in fc["bbox"]]}
+                           for fc in faces],
+                 "bodies": [{"face_ref": b["ref"], "bbox": [float(v) for v in b["bbox"]]}
+                            for b in bodies]},
+                timeout=200)
+        except (WorkerError, WorkerUnavailable) as exc:
+            # Transport/worker-process failures (non-200, timeout, unreachable) are
+            # a different exception hierarchy than a clean per-item error response
+            # (resp['error'] below) — translate both into the one contract this
+            # class's docstring promises, so a caller that only catches RuntimeError
+            # (matching the local AgeGenderEstimator) isn't left with an unhandled
+            # WorkerError turning into a bare 500 with no detail.
+            raise RuntimeError(str(exc)) from exc
         if resp.get("error"):
             raise RuntimeError(resp["error"])
         return resp.get("results") or []
@@ -1318,6 +1327,13 @@ class RemoteYOLODetector:
         self.set_vocab(vocab)
 
     def detect_images(self, paths):
+        """Returns [(path, detections, error), ...], error=None on success — same
+        never-raises, per-item-error contract as the local YOLOWorldDetector
+        (detector.py), which callers like body_index.embed_bodies_for_file rely
+        on (`if error: raise RuntimeError(...)`). A transport/worker-process
+        failure (non-200, timeout, unreachable) is caught here and folded into
+        that same per-item error instead of propagating as a raw WorkerError,
+        which would otherwise abort every remaining path in this batch too."""
         results_out = []
         for path in paths:
             basename = os.path.basename(path)
@@ -1326,10 +1342,14 @@ class RemoteYOLODetector:
                 results_out.append((path, [], read_error))
                 continue
             self.client.record("detect_objects", basename)
-            resp = self.client.request(
-                worker_protocol.PATH_DETECT_OBJECTS,
-                {"name": basename, "image": image_bytes, "vocab": self._vocab},
-            )
+            try:
+                resp = self.client.request(
+                    worker_protocol.PATH_DETECT_OBJECTS,
+                    {"name": basename, "image": image_bytes, "vocab": self._vocab},
+                )
+            except (WorkerError, WorkerUnavailable) as exc:
+                results_out.append((path, [], str(exc)))
+                continue
             detections = []
             for d in (resp.get("detections") or []):
                 class_name = d[0]

@@ -195,6 +195,24 @@ def _cleanup(path):
         print(f"[worker] WARNING: could not remove temp file {path}: {e}", flush=True)
 
 
+def _log_handler_error(context, e):
+    """Log a request handler's exception to stdout, defensively. Every handler
+    below is documented (build_app) to always return HTTP 200 with a packed
+    error body -- but that invariant only holds if logging the FIRST exception
+    can't itself raise a SECOND one. A closed stdout/stderr pipe (the worker's
+    controlling terminal/log consumer went away) turns a bare print() into a
+    BrokenPipeError, which — unlike anything inside the handler's own try block
+    — is NOT caught by it, since it happens inside the `except` suite itself.
+    That second, unrelated exception then escapes the handler entirely,
+    producing a genuine unhandled-exception HTTP 500 with no useful detail,
+    masking whatever the real, now-unlogged error was."""
+    try:
+        traceback.print_exc()
+        print(f"[worker] handled {context} -> ERROR {e}", flush=True)
+    except Exception:  # hook-allow: broad -- logging must never be the reason a handler 500s
+        pass
+
+
 # ---------------------------------------------------------------------------
 # Request handlers. build_app() dispatches each POST /<op> to the matching entry
 # here via the 6-parameter signature these have always had (only `data` is used;
@@ -322,8 +340,7 @@ def handle_ping(path, data, request_id, link_id, remote_identity, requested_at):
               f"models={resp['models']}", flush=True)
         return worker_protocol.pack(resp)
     except Exception as e:  # hook-allow: broad — report error to caller/job
-        traceback.print_exc()
-        print(f"[worker] handled {worker_protocol.PATH_PING} () -> ERROR {e}", flush=True)
+        _log_handler_error(f"{worker_protocol.PATH_PING} ()", e)
         return worker_protocol.pack({"ok": False, "models": [], "error": str(e)})
 
 
@@ -377,8 +394,7 @@ def handle_pattern(path, data, request_id, link_id, remote_identity, requested_a
         print(f"[worker] handled {worker_protocol.PATH_PATTERN} ({name}) -> {len(out)} tiles", flush=True)
         return worker_protocol.pack({"tiles": out, "algo": pd.ALGO_TAG, "error": None})
     except Exception as e:  # hook-allow: broad — report error to caller/job
-        traceback.print_exc()
-        print(f"[worker] handled {worker_protocol.PATH_PATTERN} ({name}) -> ERROR {e}", flush=True)
+        _log_handler_error(f"{worker_protocol.PATH_PATTERN} ({name})", e)
         return worker_protocol.pack({"error": str(e)})
 
 
@@ -459,8 +475,7 @@ def handle_pattern_dino(path, data, request_id, link_id, remote_identity, reques
                                      "lock_wait_seconds": stats["lock_wait_seconds"],
                                      "wall_seconds": wall, "error": None})
     except Exception as e:  # hook-allow: broad — report error to caller/job
-        traceback.print_exc()
-        print(f"[worker] handled {worker_protocol.PATH_PATTERN_DINO} ({op}) -> ERROR {e}", flush=True)
+        _log_handler_error(f"{worker_protocol.PATH_PATTERN_DINO} ({op})", e)
         return worker_protocol.pack({"results": [], "queries": b"", "n": 0, "algo": None, "dim": None,
                                      "proto": worker_protocol.PATTERN_DINO_PROTOCOL_VERSION,
                                      "error": str(e)})
@@ -490,8 +505,7 @@ def handle_region(path, data, request_id, link_id, remote_identity, requested_at
         print(f"[worker] handled {worker_protocol.PATH_REGION} ({name}) -> {out['n']} vectors", flush=True)
         return worker_protocol.pack({**out, "algo": ri.ALGO_TAG, "error": None})
     except Exception as e:  # hook-allow: broad — report error to caller/job
-        traceback.print_exc()
-        print(f"[worker] handled {worker_protocol.PATH_REGION} ({name}) -> ERROR {e}", flush=True)
+        _log_handler_error(f"{worker_protocol.PATH_REGION} ({name})", e)
         return worker_protocol.pack({"error": str(e)})
 
 
@@ -599,8 +613,7 @@ def handle_detect_faces_paths(path, data, request_id, link_id, remote_identity, 
             "proto": worker_protocol.FACE_PROTOCOL_VERSION,
             "orient": worker_protocol.ORIENT_GATE_VERSION, "error": None})
     except Exception as e:  # hook-allow: broad — report error to caller/job
-        traceback.print_exc()
-        print(f"[worker] handled {worker_protocol.PATH_DETECT_FACES_PATHS} -> ERROR {e}", flush=True)
+        _log_handler_error(f"{worker_protocol.PATH_DETECT_FACES_PATHS}", e)
         return worker_protocol.pack({
             "results": [], "proto": worker_protocol.FACE_PROTOCOL_VERSION, "error": str(e)})
 
@@ -621,9 +634,7 @@ def handle_detect_faces(path, data, request_id, link_id, remote_identity, reques
         return worker_protocol.pack({"faces": out_faces, "error": error, "timings": timings,
                                      "orient": worker_protocol.ORIENT_GATE_VERSION})
     except Exception as e:  # hook-allow: broad — report error to caller/job
-        traceback.print_exc()
-        print(f"[worker] handled {worker_protocol.PATH_DETECT_FACES} ({name}) -> ERROR {e}",
-              flush=True)
+        _log_handler_error(f"{worker_protocol.PATH_DETECT_FACES} ({name})", e)
         return worker_protocol.pack({"faces": [], "error": str(e)})
     finally:
         if tmp is not None:
@@ -656,9 +667,7 @@ def handle_embed_bbox(path, data, request_id, link_id, remote_identity, requeste
               f"det_score={resp['det_score']:.3f}", flush=True)
         return worker_protocol.pack(resp)
     except Exception as e:  # hook-allow: broad — report error to caller/job
-        traceback.print_exc()
-        print(f"[worker] handled {worker_protocol.PATH_EMBED_BBOX} ({name}) -> ERROR {e}",
-              flush=True)
+        _log_handler_error(f"{worker_protocol.PATH_EMBED_BBOX} ({name})", e)
         return worker_protocol.pack({
             "bbox": None, "embedding": None, "det_score": 0.0, "angle": 0.0,
             "error": str(e)})
@@ -708,9 +717,7 @@ def handle_normalize_faces(path, data, request_id, link_id, remote_identity, req
         return worker_protocol.pack({"faces": out_faces, "error": None,
                                      "orient": worker_protocol.ORIENT_GATE_VERSION})
     except Exception as e:  # hook-allow: broad — report error to caller/job
-        traceback.print_exc()
-        print(f"[worker] handled {worker_protocol.PATH_NORMALIZE_FACES} ({name}) -> ERROR {e}",
-              flush=True)
+        _log_handler_error(f"{worker_protocol.PATH_NORMALIZE_FACES} ({name})", e)
         return worker_protocol.pack({"faces": [], "error": str(e)})
 
 
@@ -839,8 +846,7 @@ def handle_embed_both_paths(path, data, request_id, link_id, remote_identity, re
                 results[i]["error"] = f"rejected: {e}"
         return _embed_items_reply(worker_protocol.PATH_EMBED_BOTH_PATHS, results, idx_of)
     except Exception as e:  # hook-allow: broad — report error to caller/job
-        traceback.print_exc()
-        print(f"[worker] handled {worker_protocol.PATH_EMBED_BOTH_PATHS} -> ERROR {e}", flush=True)
+        _log_handler_error(f"{worker_protocol.PATH_EMBED_BOTH_PATHS}", e)
         return worker_protocol.pack({
             "results": [], "siglip_model": None, "dino_model": None, "gpu_seconds": 0.0,
             "proto": worker_protocol.EMBED_PROTOCOL_VERSION, "error": str(e)})
@@ -867,9 +873,7 @@ def handle_embed_both_batch(path, data, request_id, link_id, remote_identity, re
         return _embed_items_reply(worker_protocol.PATH_EMBED_BOTH_BATCH, results,
                                   {p: [i] for p, i in idx_of.items()})
     except Exception as e:  # hook-allow: broad — report error to caller/job
-        traceback.print_exc()
-        print(f"[worker] handled {worker_protocol.PATH_EMBED_BOTH_BATCH} -> ERROR {e}",
-              flush=True)
+        _log_handler_error(f"{worker_protocol.PATH_EMBED_BOTH_BATCH}", e)
         return worker_protocol.pack({
             "results": [], "siglip_model": None, "dino_model": None, "gpu_seconds": 0.0,
             "proto": worker_protocol.EMBED_PROTOCOL_VERSION, "error": str(e)})
@@ -917,8 +921,7 @@ def _masked_reply(path_name, results, masked):
 
 
 def _masked_error(path_name, e):
-    traceback.print_exc()
-    print(f"[worker] handled {path_name} -> ERROR {e}", flush=True)
+    _log_handler_error(f"{path_name}", e)
     return worker_protocol.pack({
         "results": [], "siglip_model": None, "dino_model": None, "gpu_seconds": 0.0,
         "proto": worker_protocol.EMBED_PROTOCOL_VERSION,
@@ -1000,9 +1003,7 @@ def handle_embed_siglip_text(path, data, request_id, link_id, remote_identity, r
             "siglip_model": sig.model_id(),
             "proto": worker_protocol.EMBED_PROTOCOL_VERSION, "error": None})
     except Exception as e:  # hook-allow: broad — report error to caller/job
-        traceback.print_exc()
-        print(f"[worker] handled {worker_protocol.PATH_EMBED_SIGLIP_TEXT} ({text!r}) -> ERROR {e}",
-              flush=True)
+        _log_handler_error(f"{worker_protocol.PATH_EMBED_SIGLIP_TEXT} ({text!r})", e)
         return worker_protocol.pack({
             "embedding": None, "siglip_model": None,
             "proto": worker_protocol.EMBED_PROTOCOL_VERSION, "error": str(e)})
@@ -1034,9 +1035,7 @@ def handle_detect_objects(path, data, request_id, link_id, remote_identity, requ
               flush=True)
         return worker_protocol.pack({"detections": out, "error": error})
     except Exception as e:  # hook-allow: broad — report error to caller/job
-        traceback.print_exc()
-        print(f"[worker] handled {worker_protocol.PATH_DETECT_OBJECTS} ({name}) -> ERROR {e}",
-              flush=True)
+        _log_handler_error(f"{worker_protocol.PATH_DETECT_OBJECTS} ({name})", e)
         return worker_protocol.pack({"detections": [], "error": str(e)})
     finally:
         if tmp is not None:
@@ -1063,9 +1062,7 @@ def handle_estimate_age(path, data, request_id, link_id, remote_identity, reques
               f"{len(results)} face(s)/body(ies)", flush=True)
         return worker_protocol.pack({"results": results, "error": None})
     except Exception as e:  # hook-allow: broad — report error to caller/job
-        traceback.print_exc()
-        print(f"[worker] handled {worker_protocol.PATH_ESTIMATE_AGE} ({name}) -> ERROR {e}",
-              flush=True)
+        _log_handler_error(f"{worker_protocol.PATH_ESTIMATE_AGE} ({name})", e)
         return worker_protocol.pack({"results": [], "error": str(e)})
     finally:
         if tmp is not None:
@@ -1471,9 +1468,7 @@ def handle_tag_detect(path, data, request_id, link_id, remote_identity, requeste
               f"{len(detections)} detections", flush=True)
         return worker_protocol.pack({'detections': detections, 'error': None})
     except Exception as e:  # hook-allow: broad — report error to caller/job
-        traceback.print_exc()
-        print(f"[worker] handled {worker_protocol.PATH_TAG_DETECT} ({name}) -> ERROR {e}",
-              flush=True)
+        _log_handler_error(f"{worker_protocol.PATH_TAG_DETECT} ({name})", e)
         return worker_protocol.pack({'detections': [], 'error': str(e)})
     finally:
         if tmp is not None:
