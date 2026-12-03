@@ -12,18 +12,19 @@
 <div class="grid">
   {% for s in studios %}
   {% set sid = s.id if s.id is defined and s.id is not none else s.name %}
+  {% set studio_href = '/studios/' ~ s.id if s.id is defined and s.id is not none else '/sets?studio=' ~ (s.name | urlencode) %}
   <div class="card">
-    <a class="card-img-link" href="/sets?studio={{ s.name | urlencode }}">
+    <a class="card-img-link" href="{{ studio_href }}">
       <div style="aspect-ratio:1;background:#070D07;display:flex;align-items:center;justify-content:center;font-size:2.5rem;">🏢</div>
     </a>
     <div class="card-body">
       <div class="card-name" title="{{ s.name }}">
-        <a href="/sets?studio={{ s.name | urlencode }}">{{ s.name }}</a>
+        <a href="{{ studio_href }}">{{ s.name }}</a>
         <button type="button" class="studio-rename-btn heart-btn-inline" data-studio="{{ s.name }}"
                 title="Rename this studio everywhere (renaming to an existing studio merges them)" style="font-size:0.8em;">✏️</button>
       </div>
-      <div class="sub" style="font-size:0.78rem;">{{ s.set_count }} set(s) &nbsp;·&nbsp; {{ s.image_count }} image(s)
-        {% if s.id is defined and s.id is not none %} &nbsp;·&nbsp; <a href="/studios/{{ s.id }}">suggest photos</a>{% endif %}</div>
+      <div class="sub" style="font-size:0.78rem;">
+        <a href="/sets?studio={{ s.name | urlencode }}">{{ s.set_count }} set(s)</a> &nbsp;·&nbsp; {{ s.image_count }} image(s)</div>
       <div class="studio-location-section" style="margin-top:6px;">
         <div class="studio-location-list" data-studio-id="{{ sid | urlencode }}"
              style="display:flex;flex-wrap:wrap;gap:6px;">

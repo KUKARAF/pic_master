@@ -10,9 +10,12 @@
   {{ macros.steering_summary('studio', studio.id, studio.name) }}
 </div>
 
-<p class="sub" style="margin-bottom:20px;">
+<p class="sub" style="margin-bottom:12px;">
   {{ member_count }} image(s) carry this studio (directly or via its sets).
-  <a href="/sets?studio={{ studio.name | urlencode }}">Browse its sets</a>
+</p>
+<p style="margin-bottom:20px;">
+  <a class="btn-similar studio-sets-link" href="/sets?studio={{ studio.name | urlencode }}"
+     style="display:inline-block;padding:8px 14px;">Sets in this studio →</a>
 </p>
 
 <div class="section-title" style="margin-top:28px;margin-bottom:12px;">

@@ -273,6 +273,24 @@ def test_steering_button_wired_on_detail_pages():
     assert 'window.openSteeringModal' in js
 
 
+def test_studio_list_card_links_to_detail_and_detail_links_sets():
+    t = os.path.join(os.path.dirname(web.__file__), 'templates')
+
+    def read(n):
+        return open(os.path.join(t, n), encoding='utf-8').read()
+    lst = read('studios.html')
+    # The card image and name go to the studio detail page, not the sets list.
+    assert "studio_href = '/studios/' ~ s.id" in lst
+    assert 'href="{{ studio_href }}"' in lst
+    assert 'card-img-link" href="/sets?studio' not in lst
+    assert 'suggest photos' not in lst
+    # Set count stays reachable as a secondary link to the sets listing.
+    assert '/sets?studio={{ s.name | urlencode }}">{{ s.set_count }} set(s)</a>' in lst
+    det = read('studio_detail.html')
+    assert 'Sets in this studio' in det
+    assert 'href="/sets?studio={{ studio.name | urlencode }}"' in det
+
+
 def _loc_names(client, loc, ids, model):
     r = client.post(f'/api/locations/{loc}/similar-files?limit=500&model={model}', json={'exclude': []})
     assert r.status_code == 200, r.text
