@@ -1301,6 +1301,7 @@
       // itself never scrolls (see .modal-box-flex), so there's never a scrollbar inside
       // a scrollbar, and nothing scrolls at all when the content fits.
       box.classList.add('modal-box-flex');
+      if (options.setPicker) box.classList.add('modal-box-setpicker');
       if (options.previewImage) {
         const preview = document.createElement('img');
         preview.className = 'modal-preview';
@@ -1487,7 +1488,7 @@
       let optSeq = 0;
 
       if (options.suggestForFileId != null && options.type === 'set') {
-        fetch('/api/files/' + options.suggestForFileId + '/suggested-sets?limit=6')
+        fetch('/api/files/' + options.suggestForFileId + '/suggested-sets?limit=24')
           .then(function (r) { return r.ok ? r.json() : { results: [] }; })
           .then(function (data) {
             if (resolved) return;
@@ -1660,13 +1661,22 @@
           pool.filter(function (it) { return !sIds[it.id]; }).slice(0, 50)
             .forEach(function (it) { out.push({ kind: 'existing', item: it }); });
         } else {
-          const sIds = {};
-          suggestSets.forEach(function (s) { sIds[s.id] = true; });
+          // Text filters the pool; similarity orders it. Suggested sets (the photo's
+          // image-similarity ranking) come first by score; everything else keeps
+          // plain text-match order after them.
+          const simById = {};
+          suggestSets.forEach(function (s) { simById[s.id] = s.score; });
           pool.map(function (item) { return { item: item, score: fuzzyScore(query, config.matchText ? config.matchText(item) : config.label(item)) }; })
             .filter(function (x) { return x.score !== null; })
-            .sort(function (a, b) { return a.score - b.score; })
+            .sort(function (a, b) {
+              const sa = simById[a.item.id], sb = simById[b.item.id];
+              const ha = sa != null, hb = sb != null;
+              if (ha && hb) return (sb - sa) || (a.score - b.score);
+              if (ha !== hb) return ha ? -1 : 1;
+              return a.score - b.score;
+            })
             .slice(0, 50)
-            .forEach(function (x) { out.push({ kind: 'existing', item: x.item, suggested: !!sIds[x.item.id] }); });
+            .forEach(function (x) { out.push({ kind: 'existing', item: x.item, suggested: simById[x.item.id] != null }); });
         }
         return out;
       }
@@ -1796,78 +1806,19 @@
   window.openSetSearchModal = openSetSearchModal;
 
   /* The one set picker used everywhere you add a photo to a set — the photo page's
-     "＋ Add to set" AND the set page's "o" quick-move — so there's a single component
-     with the "Likely sets" suggestions aside, not two. Pass the file the suggestions
-     should rank for (`fileId`), the sets to exclude (`excludeIds`), and what to do
-     with the chosen set (`onResolved`). Omitting fileId gives a plain search (no
-     suggestions), e.g. the "add queue to set" flow. */
+     "＋ Add to set", the set page's "o" quick-move and per-photo "＋ Add". One
+     mobile-friendly column: a single search box over a single list. Pass the file
+     the suggestions should rank for (`fileId`), the sets to exclude (`excludeIds`),
+     and what to do with the chosen set (`onResolved`). With a fileId the list leads
+     with the sets this photo most likely belongs to (✨, ordered by image
+     similarity), and typing filters the list by text while keeping that similarity
+     order. Omitting fileId gives a plain text search, e.g. "add queue to set". */
   function openSetPicker(opts) {
     opts = opts || {};
-    var excludeIds = opts.excludeIds || [];
-    var fileId = opts.fileId;
-    var extra = {};
-    if (fileId != null) {
-      // Right-hand panel: the sets this photo most likely belongs to, ranked by
-      // Image similarity to each set's members. Click one to add it there.
-      extra.aside = function (panel, resolve) {
-        var heading = document.createElement('div');
-        heading.className = 'modal-aside-title';
-        heading.textContent = 'Likely sets';
-        panel.appendChild(heading);
-        var loading = document.createElement('div');
-        loading.className = 'sub';
-        loading.textContent = 'Loading…';
-        panel.appendChild(loading);
-        fetch('/api/files/' + fileId + '/suggested-sets?limit=6')
-          .then(function (r) { return r.ok ? r.json() : { results: [] }; })
-          .then(function (data) {
-            loading.remove();
-            var sugg = (data.results || [])
-              .filter(function (s) { return excludeIds.indexOf(Number(s.id)) === -1; })
-              .slice(0, 5);
-            if (!sugg.length) {
-              var empty = document.createElement('div');
-              empty.className = 'sub';
-              empty.textContent = 'No likely sets.';
-              panel.appendChild(empty);
-              return;
-            }
-            sugg.forEach(function (s) {
-              var item = document.createElement('button');
-              item.type = 'button';
-              item.className = 'modal-aside-set';
-              item.title = 'Add to "' + s.name + '"';
-              var img = document.createElement('img');
-              img.className = 'modal-aside-set-img';
-              img.width = 44; img.height = 44;
-              img.alt = '';
-              if (s.thumb_id != null) img.src = '/thumb/' + s.thumb_id;
-              item.appendChild(img);
-              var meta = document.createElement('div');
-              meta.className = 'modal-aside-face-meta';
-              var nm = document.createElement('div');
-              nm.className = 'modal-aside-set-name';
-              nm.textContent = s.name;
-              meta.appendChild(nm);
-              if (s.studio) {
-                var st = document.createElement('div');
-                st.className = 'modal-aside-set-studio';
-                st.textContent = s.studio;
-                meta.appendChild(st);
-              }
-              var sc = document.createElement('div');
-              sc.className = 'sub';
-              sc.textContent = (s.score != null ? Number(s.score).toFixed(2) : '');
-              meta.appendChild(sc);
-              item.appendChild(meta);
-              item.addEventListener('click', function () { resolve(s); });
-              panel.appendChild(item);
-            });
-          })
-          .catch(function () { loading.textContent = "Couldn't load suggestions."; });
-      };
-    }
-    openSetSearchModal(opts.onResolved, excludeIds, extra);
+    openSetSearchModal(opts.onResolved, opts.excludeIds || [], {
+      suggestForFileId: opts.fileId,
+      setPicker: true,
+    });
   }
 
   window.openSetPicker = openSetPicker;

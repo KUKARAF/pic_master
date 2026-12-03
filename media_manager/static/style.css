@@ -533,21 +533,6 @@ input[type="range"] { accent-color: var(--accent); }
 .modal-aside-face:hover { border-color: var(--border-accent); background: var(--input-bg); }
 .modal-aside-face-img { border-radius: 50%; object-fit: cover; flex-shrink: 0; }
 .modal-aside-face-name { color: var(--chip-blue); font-size: 15px; line-height: 1.1; }
-/* Suggested-set aside rows (the set picker's right column): same layout as a
-   face suggestion, but the thumbnail is a squared-off representative photo of the
-   set (not a round face crop) and the meta shows studio + similarity score. */
-.modal-aside-set {
-  display: flex; align-items: center; gap: 8px; width: 100%; text-align: left;
-  background: none; border: 1px solid transparent; border-radius: var(--radius);
-  padding: 4px; cursor: pointer; margin-bottom: 4px;
-}
-.modal-aside-set:hover { border-color: var(--border-accent); background: var(--input-bg); }
-.modal-aside-set-img {
-  width: 44px; height: 44px; border-radius: var(--radius); object-fit: cover;
-  flex-shrink: 0; background: var(--input-bg);
-}
-.modal-aside-set-name { color: var(--chip-blue); font-size: 15px; line-height: 1.1; }
-.modal-aside-set-studio { color: var(--text-muted); font-size: 12px; line-height: 1.2; }
 .modal-list-item {
   display: flex;
   justify-content: space-between;
@@ -566,6 +551,22 @@ input[type="range"] { accent-color: var(--accent); }
 .esm-sugg-mark { color: var(--accent); font-size: 0.85em; opacity: 0.85; }
 .modal-list-item-thumb { width: 76px; height: 76px; border-radius: 50%; object-fit: cover; margin-left: 10px; flex-shrink: 0; }
 .modal-list-item-thumb.square { border-radius: var(--radius-card); }
+
+/* Set picker (openSetPicker, photo page + set page): one column, one search box, one
+   list. Every tap target is at least 44-60px tall; the box fits a 360px phone. */
+.modal-box.modal-box-setpicker { width: 440px; }
+.modal-box-setpicker .modal-title .modal-close-btn { font-size: 16px; min-width: 44px; min-height: 44px; }
+.modal-box-setpicker input[type="text"] { font-size: 17px; min-height: 52px; padding: 12px; }
+.modal-box-setpicker .modal-list-item { min-height: 60px; padding: 8px 10px; }
+.modal-box-setpicker .modal-list-item-thumb { width: 48px; height: 48px; margin-left: 8px; }
+.modal-box-setpicker .modal-suggest-title { font-size: 9px; margin: 6px 0; }
+.modal-box-setpicker .btn-similar { min-height: 52px; padding: 0 14px; font-size: 10px; }
+@media (max-width: 480px) {
+  .modal-box.modal-box-setpicker {
+    width: calc(100vw - 24px); max-width: calc(100vw - 24px);
+    max-height: calc(100vh - 24px); padding: 14px;
+  }
+}
 
 /* Suggested sets pre-listed at the top of the set picker (photo page only). */
 /* Clickable person-name suggestions that pop up as you type in the set picker. */
