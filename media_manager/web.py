@@ -432,6 +432,16 @@ class TextSimilaritySearchBody(BaseModel):
     ignore_photo: bool = False
 
 
+class UnifiedSearchBody(BaseModel):
+    """POST /api/search/unified. `q` and `base_filter` use the media_manager.search_query
+    language. `reference_file_id` (optional) blends/uses that photo's SigLIP 2 embedding."""
+    q: str = ''
+    base_filter: str = ''
+    reference_file_id: Optional[int] = None
+    limit: int = 50
+    offset: int = 0
+
+
 def _gray_placeholder() -> bytes:
     """Return a gray 400×400 JPEG as bytes (used when thumbnail generation fails)."""
     img = PILImage.new('RGB', (400, 400), color=(180, 180, 180))
@@ -6100,6 +6110,183 @@ def create_app(data_root: str) -> FastAPI:
         results = _rank_space_results(file_ids, checksums, scores, limit, exclude_ids=(file_id,))
         return {'results': results, 'cards': _cards_for_results(results),
                 'no_embedding': False, 'message': message}
+
+    def _unified_resolve_names(names, lookup, fuzzy=True):
+        """names -> (checksum_sets, resolved, unresolved). `lookup` = {name: set(checksums)}.
+        Case-insensitive exact match (several names differing only in case are unioned);
+        failing that, a UNIQUE substring match; otherwise the name is unresolved."""
+        lower = {}
+        for name, cs in lookup.items():
+            lower.setdefault(name.lower(), []).append((name, cs))
+        sets, resolved, unresolved = [], [], []
+        for want in names:
+            w = want.strip().lower()
+            hits = lower.get(w)
+            if hits is None and fuzzy:
+                partial = [k for k in lower if w and w in k]
+                hits = lower[partial[0]] if len(partial) == 1 else None
+            if not hits:
+                unresolved.append(want)
+                continue
+            resolved.append({'query': want, 'name': hits[0][0]})
+            sets.append(set().union(*(cs for _n, cs in hits)))
+        return sets, resolved, unresolved
+
+    def _unified_filter(parsed, maps):
+        """Apply a ParsedQuery's include/exclude filters. Returns (include_set|None,
+        exclude_set, resolved{kind:[..]}, unresolved{kind:[..]}). Includes AND together
+        (an unresolvable include makes the result empty); excludes are unioned."""
+        category_map, tag_map, set_map, identity_map = maps
+        set_names = {}
+        for s in manual.list_sets():
+            set_names.setdefault(s['name'], set()).update(set_map.get(s['id'], ()))
+        lookups = {'people': identity_map, 'tags': tag_map, 'sets': set_names,
+                   'categories': category_map}
+        include, exclude = None, set()
+        resolved, unresolved = {}, {}
+        for kind, lookup in lookups.items():
+            for side in ('include', 'exclude'):
+                names = getattr(parsed, f'{kind}_{side}')
+                if not names:
+                    continue
+                sets, res, unres = _unified_resolve_names(names, lookup)
+                resolved.setdefault(kind, []).extend({**r, 'negated': side == 'exclude'} for r in res)
+                if unres:
+                    unresolved.setdefault(kind, []).extend(unres)
+                if side == 'exclude':
+                    for s in sets:
+                        exclude |= s
+                else:
+                    for s in sets:
+                        include = s if include is None else include & s
+                    if unres:
+                        include = set()
+        return include, exclude, resolved, unresolved
+
+    @app.post('/api/search/unified')
+    def api_search_unified(body: UnifiedSearchBody):
+        """One query language for the nav search (see media_manager/search_query.py):
+        `@person`, `#tag`, `category:x`, `set:x` (quote values with spaces), `not`/`-` to
+        negate the next term, everything else = free-text SigLIP 2 query (negated free
+        text steers AWAY from it).
+
+        Request: {q, base_filter?, reference_file_id?, limit=50 (1..500), offset=0}.
+          - base_filter: same syntax; ONLY its @/#/category:/set: filters are applied
+            (ANDed with q's); its free text is ignored (it is a filter, not a ranker).
+          - reference_file_id: use that photo's SigLIP 2 embedding as an image query,
+            blended with q's text when present (hybrid, like /photo's find pill). The
+            reference itself is excluded from results.
+        Semantics: includes AND together, excludes are removed. Names resolve
+        case-insensitively (exact, else a unique substring). An include that cannot be
+        resolved yields NO results (listed in `unresolved`); an unresolved exclude is
+        ignored (also listed). Ranking: semantic and/or reference -> by similarity;
+        filters only -> newest added first. Hidden/trashed files never appear; captured
+        stills surface as their source video. 400 when there is nothing to search.
+
+        Response: {
+          results: [{file_id, score|None}], cards: [...enriched grid cards], offset,
+          has_more, total_candidates: int|None (files passing the filters; None when no
+          filters), mode: 'semantic'|'filter'|'hybrid',  # hybrid = filters + ranking
+          interpretation: {query: <ParsedQuery dict>, base: <ParsedQuery dict>|null,
+            resolved: {people|tags|sets|categories: [{query, name, negated}]},
+            unresolved: {kind: [names]}, reference_file_id},
+          no_embedding: bool, message: str }
+        ParsedQuery dict keys: {people,tags,categories,sets}_{include,exclude} (lists of
+        str), semantic_positive, semantic_negative."""
+        from media_manager.search_query import parse_query  # hook-allow: lazy -- pure module
+        parsed, base = parse_query(body.q), parse_query(body.base_filter)
+        merged = parse_query('')
+        for kind in ('people', 'tags', 'categories', 'sets'):
+            for side in ('include', 'exclude'):
+                attr = f'{kind}_{side}'
+                setattr(merged, attr, getattr(parsed, attr) + getattr(base, attr))
+        limit, offset = max(1, min(int(body.limit), 500)), max(0, int(body.offset))
+        pos, neg = parsed.semantic_positive, parsed.semantic_negative
+        ref_id = body.reference_file_id
+        if ref_id is not None:
+            _file_or_404(ref_id)
+        if merged.is_empty() and not pos and not neg and ref_id is None:
+            raise HTTPException(status_code=400, detail='Empty query.')
+
+        set_map = _set_checksums_by_id()
+        maps = (_category_checksums_by_name(), _tag_checksums_by_label(), set_map,
+                _identity_checksums_by_name(set_map))
+        include, exclude, resolved, unresolved = _unified_filter(merged, maps)
+        has_filters = merged.has_filters()
+        interpretation = {'query': parsed.to_dict(), 'base': base.to_dict() if body.base_filter.strip() else None,
+                          'resolved': resolved, 'unresolved': unresolved, 'reference_file_id': ref_id}
+
+        def respond(page, has_more, mode, total, message='', no_embedding=False):
+            return {'results': page, 'cards': _cards_for_results(page), 'offset': offset,
+                    'has_more': has_more, 'total_candidates': total, 'mode': mode,
+                    'interpretation': interpretation, 'no_embedding': no_embedding,
+                    'message': message}
+
+        candidates = None
+        if has_filters:
+            candidates = (include if include is not None else None)
+            if candidates is None:
+                # Exclude-only: every non-hidden file minus the excluded ones.
+                candidates = {r[0] for r in db.conn.execute('SELECT checksum FROM files_with_path WHERE hidden = 0')}
+            candidates = candidates - exclude
+        total = len(candidates) if candidates is not None else None
+
+        if not (pos or neg or ref_id is not None):
+            rows = [r for r in _ordered_rows(candidates, 'added', 'desc') if not r['hidden']]
+            trashed = _trashed_file_ids()
+            rows = [r for r in rows if r['id'] not in trashed]
+            page = [{'file_id': r['id'], 'score': None} for r in rows[offset:offset + limit]]
+            return respond(page, len(rows) > offset + limit, 'filter', total)
+
+        # ---- semantic / reference ranking ----
+        def embed(text):
+            try:
+                v = np.asarray(_get_siglip_embedder().embed_text(text), dtype=np.float32)
+            except HTTPException:
+                raise
+            except Exception as exc:  # hook-allow: broad -- worker down / no GPU / model load: surface the message
+                raise HTTPException(status_code=502, detail=f'Could not embed the query: {exc}')
+            n = float(np.linalg.norm(v))
+            return v / n if n > 0 else v
+
+        message = ''
+        parts = []
+        if pos:
+            parts.append(embed(pos))
+        if ref_id is not None:
+            ref_bytes = db.get_space_embedding('siglip', ref_id)
+            if ref_bytes is None:
+                message = f'The reference photo has no siglip embedding yet. {NO_EMB_HINT}'
+            else:
+                rv = np.frombuffer(ref_bytes, dtype=np.float32)
+                n = float(np.linalg.norm(rv))
+                parts.append(rv / n if n > 0 else rv)
+        if parts:
+            query = _mean_unit(parts)
+            if neg:
+                query = query - 0.5 * embed(neg)
+        elif neg:
+            query = -embed(neg)
+        else:   # reference without embedding and no text: nothing to rank by
+            return respond([], False, 'semantic', total, message, no_embedding=True)
+        file_ids, checksums, scores = _score_space('siglip', query)
+        if scores.shape[0] == 0:
+            return respond([], False, 'semantic', total, f'No siglip embeddings exist yet. {NO_EMB_HINT}',
+                           no_embedding=True)
+        if candidates is not None:
+            # A candidate video's captured stills carry its embedding too (see _rank_space_results).
+            allowed = set(candidates)
+            for still, parent in manual.get_all_frame_capture_parents().items():
+                if parent in allowed:
+                    allowed.add(still)
+            keep = np.fromiter((c in allowed for c in checksums), dtype=bool, count=len(checksums))
+            file_ids, scores = file_ids[keep], scores[keep]
+            checksums = [c for c, k in zip(checksums, keep) if k]
+        exclude_ids = (ref_id,) if ref_id is not None else ()
+        ranked = _rank_space_results(file_ids, checksums, scores, offset + limit + 1, exclude_ids=exclude_ids)
+        page = ranked[offset:offset + limit]
+        return respond(page, len(ranked) > offset + limit, 'hybrid' if has_filters else 'semantic',
+                       total, message)
 
     @app.get('/semantic', response_class=HTMLResponse)
     def semantic_page(request: Request, q: str = '', model: str = 'siglip2', page: int = 1):
