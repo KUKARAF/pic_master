@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "_macros.html" as macros %}
 
 {% block title %}Clean up {{ name }} — media{% endblock %}
 
@@ -55,6 +56,8 @@
     <input type="checkbox" id="cl-group"> For faces from a video: apply my decision to <strong>all</strong> the uncertain
     frames of that video at once (off = each frame is decided on its own)</label>
   <div class="swipe-page" id="cl-swipe" style="display:none;">
+    {# Buffer slider only: a swipe here can REMOVE a face, so no auto-approve. #}
+    {{ macros.swipe_controls('cl', 0.65, buffer=True, auto=False) }}
     <div class="swipe-stack-wrap" id="cl-swipe-stack"></div>
     <div class="swipe-controls">
       <button type="button" class="swipe-btn swipe-btn-reject" id="cl-remove-btn" title="Not them: remove (↓)">✕</button>
@@ -103,6 +106,9 @@
   let anchors = new Set();
   let offset = 0, total = 0;
   let preview = null, stack = null, timer = null;
+  // Buffer-size slider only (auto=False in the macro): keep/remove here mutate data.
+  const swipeCtl = window.wireSwipeAutoControls({ prefix: 'cl', kind: 'cleanup_person', defaultThreshold: 0.65,
+    getStack: function () { return stack; } });
 
   const TRUST_TITLES = {{ trust_titles | tojson }};
   const TRUST_LABELS = {{ trust_labels | tojson }};
@@ -287,7 +293,8 @@
       stackElId: 'cl-swipe-stack',
       confirmBtnId: 'cl-keep-btn',     // up   = keep
       rejectBtnId: 'cl-remove-btn',    // down = remove
-      bufferSize: 10,
+      bufferSize: swipeCtl.bufferSize(),
+      onTopCardChange: swipeCtl.onTopCardChange,
       initialCards: [],
       autoStart: true,
       fetchMoreUrl: function (excl, bk, ba, need) { return base + '/uncertain?' + swipeParams() + '&count=' + (need || 10); },

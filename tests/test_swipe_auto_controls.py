@@ -44,6 +44,37 @@ def test_pages_render_via_jinja_parse(page):
     jinja2.Environment(loader=jinja2.FileSystemLoader(str(TEMPLATES))).get_template(page)
 
 
+@pytest.mark.parametrize('page,call,prefix,kind,auto', [
+    ('cleanup_person.html', "macros.swipe_controls('cl', 0.65, buffer=True, auto=False)", 'cl', 'cleanup_person', False),
+    ('split_person.html', "macros.swipe_controls('split', 0.65, buffer=True, auto=False)", 'split', 'split_person', False),
+    ('find_person_body.html', "macros.swipe_controls('find-body', 0.65)", 'find-body', 'find_person_body', True),
+])
+def test_person_swipe_pages_use_shared_controls(page, call, prefix, kind, auto):
+    src = (TEMPLATES / page).read_text()
+    assert call in src
+    assert f"prefix: '{prefix}', kind: '{kind}'" in src
+    assert 'swipeCtl.onTopCardChange' in src and 'swipeCtl.bufferSize()' in src
+    assert 'wireBufferSizeSlider' not in src  # the macro owns the buffer slider ids now
+    assert ('auto=False' not in call) is auto  # mutating pages must opt out of auto-approve
+
+
+def test_mutating_person_pages_never_auto_approve():
+    for page in ('cleanup_person.html', 'split_person.html'):
+        src = (TEMPLATES / page).read_text()
+        assert 'auto-approve-toggle' not in src and 'getScore' not in src
+
+
+@pytest.mark.parametrize('page', ['cleanup_person.html', 'split_person.html', 'find_person_body.html'])
+def test_person_pages_render_via_jinja_parse(page):
+    jinja2.Environment(loader=jinja2.FileSystemLoader(str(TEMPLATES))).get_template(page)
+
+
+def test_set_detail_member_check_uses_real_sets_field():
+    src = (TEMPLATES / 'set_detail.html').read_text()
+    assert 'card.is_member' not in src and 'already_member' not in src and 'card.in_set' not in src
+    assert 'card.sets' in src
+
+
 @pytest.mark.skipif(not shutil.which('node'), reason='node not installed')
 def test_helper_safety_behaviour_in_node(tmp_path):
     js = r"""

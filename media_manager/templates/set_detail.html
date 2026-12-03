@@ -771,7 +771,9 @@
   const swipeCtl = window.wireSwipeAutoControls({
     prefix: 'set', kind: 'set', defaultThreshold: 0.65,
     getStack: function() { return stackHandle; },
-    isMember: function(card) { return !!(card.is_member || card.already_member || card.in_set); },
+    // The suggestions endpoint never returns members (they are excluded from its pool);
+    // the only membership-shaped field on a card is `sets` ([{id,name,studio}], web.py _enrich_rows).
+    isMember: function(card) { return Array.isArray(card.sets) && card.sets.some(function(s) { return Number(s.id) === Number(setId); }); },
   });
 
   function fetchMoreUrl(known, need) {

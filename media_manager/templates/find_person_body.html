@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "_macros.html" as macros %}
 
 {% block title %}Find {{ name }} by body — media{% endblock %}
 
@@ -28,12 +29,7 @@
   Deprioritize photos that already have an identified face
 </label>
 
-<label class="sub" style="display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
-  Keep searching until
-  <input type="range" id="find-body-buffer-size-slider" min="10" max="200" step="10" value="10">
-  <span id="find-body-buffer-size-value">10</span>
-  are found
-</label>
+{{ macros.swipe_controls('find-body', 0.65) }}
 
 <div class="swipe-page">
   <div class="swipe-stack-wrap" id="find-body-swipe-stack"></div>
@@ -58,13 +54,18 @@
   const stackEl = document.getElementById('find-body-swipe-stack');
   if (!personName || !window.initSwipeStack || !stackEl) return;
 
-  const bufferSizeSlider = document.getElementById('find-body-buffer-size-slider');
+  // Confirm = the same POST as a manual swipe-up, so auto-approve is allowed here.
+  // Score is the body-embedding cosine (card.score), gated by the threshold.
+  let stack = null;
+  const swipeCtl = window.wireSwipeAutoControls({ prefix: 'find-body', kind: 'find_person_body', defaultThreshold: 0.65,
+    getStack: function () { return stack; } });
 
-  const stack = window.initSwipeStack({
+  stack = window.initSwipeStack({
     stackElId: 'find-body-swipe-stack',
     confirmBtnId: 'find-body-swipe-confirm-btn',
     rejectBtnId: 'find-body-swipe-reject-btn',
-    bufferSize: bufferSizeSlider ? parseInt(bufferSizeSlider.value, 10) : 10,
+    bufferSize: swipeCtl.bufferSize(),
+    onTopCardChange: swipeCtl.onTopCardChange,
     initialCards: [],
     fetchMoreUrl: function(excludeSet, biasKey, biasAction, need) {
       const avoidToggle = document.getElementById('find-body-avoid-existing-toggle');
@@ -108,7 +109,6 @@
     },
   });
 
-  wireBufferSizeSlider(stack, 'find-body-buffer-size-slider', 'find-body-buffer-size-value');
 })();
 </script>
 {% endblock %}
