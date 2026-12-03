@@ -511,6 +511,15 @@
                     data-face-ref="{{ face.ref }}" data-fav-count="{{ face.favorite or 0 }}"
                     title="Favorite this face (right-click to lower)" style="font-size:0.85em;">{% if face.favorite %}♥ {{ face.favorite }}{% else %}♡{% endif %}</button>
             {% endif %}
+            {% if face.identity %}
+            {# Anchor padlock: closed when this face is trust-3 (an anchor, see
+               person_cleanup.py); open otherwise. Clicking toggles it via /api/faces/{ref}/anchor
+               — the exact same trust state /person/{name}/cleanup's anchor picker flips. #}
+            <button type="button" class="heart-btn-inline face-anchor-btn {{ 'is-anchor' if face.is_anchor else '' }}"
+                    data-face-ref="{{ face.ref }}" data-is-anchor="{{ 1 if face.is_anchor else 0 }}"
+                    title="{% if face.is_anchor %}Anchor: a hand-confirmed reference face for face-cleanup. Click to un-anchor.{% else %}Click to set as an anchor (a hand-confirmed reference face for face-cleanup){% endif %}"
+                    style="font-size:0.85em;">{% if face.is_anchor %}🔒{% else %}🔓{% endif %}</button>
+            {% endif %}
             {% if face.frame_index is not none %}
             <span class="sub" style="font-size:0.75em;" title="Found at frame {{ face.frame_index }}">frame {{ face.frame_index }}</span>
             {% endif %}

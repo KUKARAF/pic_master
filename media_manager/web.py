@@ -229,6 +229,12 @@ class FavoriteBody(BaseModel):
     # left-click, -1 on right-click) and the endpoint returns the new count.
     delta: int = 1
 
+class AnchorBody(BaseModel):
+    # True = pick as anchor (trust 3), False = un-pick back to its prior tier. Same
+    # trust state cleanup_person.html's anchor picker flips, just for one face at a
+    # time — see ManualDB.set_face_anchor.
+    anchor: bool = True
+
 class TrashBody(BaseModel):
     # Move a file's content into the trash (soft-delete). reason: why ('duplicate',
     # 'low_quality','damaged','manual', ...); kept_checksum: the survivor it was merged
@@ -1409,9 +1415,12 @@ def create_app(data_root: str) -> FastAPI:
         (keyed by file_id, since those live entirely inside this one media.db)."""
         manual_rows = manual.get_faces_for_file(checksum)
         promoted = {r['source_face_id'] for r in manual_rows if r['source_face_id']}
+        # trust (person_cleanup.face_trust) feeds the /photo padlock: only a named
+        # (manual) face can be an anchor, so is_anchor is always False for auto rows below.
         out = [{'ref': f"manual:{r['id']}", 'bbox': [r['x1'], r['y1'], r['x2'], r['y2']],
                 'identity': r['identity'], 'frame_index': r['frame_index'],
-                'favorite': r['favorite'], 'rotation': r['rotation'], 'angle': 0.0}
+                'favorite': r['favorite'], 'rotation': r['rotation'], 'angle': 0.0,
+                'trust': person_cleanup.face_trust(r), 'is_anchor': person_cleanup.face_trust(r) >= 3}
                for r in manual_rows]
         for r in db.get_faces_for_file(file_id):
             if r['id'] in promoted:
@@ -1422,7 +1431,8 @@ def create_app(data_root: str) -> FastAPI:
             # before) drew every rotation-corrected face sideways on the photo page.
             out.append({'ref': f"auto:{r['id']}", 'bbox': json.loads(r['bbox']),
                         'identity': None, 'frame_index': r['frame_index'], 'favorite': 0,
-                        'rotation': 0, 'angle': float(r['angle'] or 0.0)})
+                        'rotation': 0, 'angle': float(r['angle'] or 0.0),
+                        'trust': 0, 'is_anchor': False})
 
         # Display safety net: collapse boxes that land on the same face (same frame,
         # IoU >= same-face threshold) so a photo whose manual.db still holds pre-fix
@@ -5931,6 +5941,67 @@ def create_app(data_root: str) -> FastAPI:
         """Text -> image search in the SigLIP 2 space. Same result shape as /api/files/{id}/similar
         (+ additive 'cards', 'offset', 'has_more'; 'no_embedding'/'message' when nothing is indexed)."""
         return _text_search('siglip2', q, limit, offset)
+
+    # ---- "Prompt stream" — /files toolbar's free-text swipe explorer ----------------
+    # Pure exploration: a free-text phrase ranks the whole library via the SigLIP 2
+    # space (same embed-and-score path as /semantic), and each swipe just biases the
+    # NEXT batch's ordering for this session (see the bias block below) — nothing is
+    # ever written to the database. There's no label, no "decided" set, no persistence
+    # at all, which is what makes this the simplest swipe stream in the app: no
+    # onConfirm/onReject/onUndo, just a ranking that nudges itself as you go.
+
+    def _next_prompt_stream_cards(query, count, exclude_ids, bias_file_id=None, bias=None):
+        """Rank the whole library against a free-text SigLIP 2 query, best first.
+        [{'ref', 'file_id', 'score', ...meta}], same shape every other swipe card gets
+        via _attach_file_meta. No bbox: nothing here is ever tagged, so there's nothing
+        to highlight.
+
+        Bias mirrors _next_tag_suggestions's single-most-recent-swipe adjustment: the
+        last confirmed/rejected card's OWN embedding is dotted against each candidate
+        and added to (confirm) or subtracted from (reject) its plain query score, then
+        the pool is re-sorted — a lightweight session-only Rocchio nudge, never stored,
+        gone the moment the page is closed."""
+        try:
+            query_vec = np.asarray(_get_siglip_embedder().embed_text(query), dtype=np.float32)
+        except HTTPException:
+            raise
+        except Exception as exc:  # hook-allow: broad -- worker down / no GPU / model load: surface the message
+            raise HTTPException(status_code=502, detail=f'Could not embed the query: {exc}')
+        file_ids, checksums, scores = _score_space('siglip', query_vec)
+        if scores.shape[0] == 0:
+            return []
+        limit = count * 3 if bias_file_id else count
+        pool = _rank_space_results(file_ids, checksums, scores, limit, exclude_ids=exclude_ids)
+        if bias_file_id is not None and bias in ('confirm', 'reject'):
+            bias_rows = db.get_space_embeddings_for_files('siglip', [bias_file_id])
+            if bias_rows:
+                bias_vec = np.frombuffer(bias_rows[0][1], dtype=np.float32)
+                sign = 1.0 if bias == 'confirm' else -1.0
+                ids_, _cs, matrix = db.get_siglip_embeddings_matrix()
+                pos = {int(f): i for i, f in enumerate(ids_)}
+                # A candidate can be a captured-still's PARENT video (see
+                # _rank_space_results' remap) that has no embedding of its own in this
+                # matrix — unlike _tag_space_pick, which simply skips those, so the
+                # lookup here can't assume every pool id is present. Missing -> no bias
+                # contribution for that one candidate, plain query score still applies.
+                pool.sort(key=lambda r: r['score'] + (
+                    sign * float(matrix[pos[r['file_id']]].dot(bias_vec)) if r['file_id'] in pos else 0.0
+                ), reverse=True)
+        cards = [{'ref': str(r['file_id']), 'file_id': r['file_id'], 'score': r['score']}
+                 for r in pool[:count]]
+        return _attach_file_meta(cards)
+
+    @app.post('/api/files/prompt-stream/next')
+    def api_next_prompt_stream(body: SwipeExcludeBody, query: str = '', count: int = 10,
+                                bias_file_id: str = '', bias: str = ''):
+        query = (query or '').strip()
+        if not query:
+            raise HTTPException(status_code=400, detail='query must not be empty')
+        exclude_ids = {int(x) for x in body.exclude if x.isdigit()}
+        bias_id = int(bias_file_id) if bias_file_id.strip().isdigit() else None
+        cards = _next_prompt_stream_cards(query, max(1, min(int(count), 50)), exclude_ids,
+                                           bias_id, bias or None)
+        return {'cards': cards}
 
     def _similar_in_space(space, file_id, limit):
         row = _file_or_404(file_id)
@@ -12809,6 +12880,24 @@ def create_app(data_root: str) -> FastAPI:
             raise HTTPException(status_code=404, detail='Face not found')
         count = manual.bump_face_favorite(raw_id, body.delta)
         return {'face_id': face_id, 'count': count}
+
+    @app.post('/api/faces/{face_id}/anchor')
+    def api_set_face_anchor(face_id: str, body: AnchorBody):
+        """The /photo padlock: pick or un-pick ONE face as an anchor without touching its
+        identity or any other face of the same person — exactly the trust state the
+        /person/{name}/cleanup anchor picker flips (see ManualDB.set_face_anchor). Only a
+        named (manual) face can be anchored; a hand-set anchor that was never "picked"
+        through the cleanup page (named directly, favorited, or a profile picture) is
+        locked and can be set but not un-set here, same as on the cleanup page."""
+        kind, raw_id = _parse_face_ref(face_id)
+        if kind != 'manual':
+            raise HTTPException(status_code=400, detail='Only named faces can be anchored')
+        try:
+            res = manual.set_face_anchor(raw_id, body.anchor)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return {'face_id': face_id, 'trust': res['trust'], 'is_anchor': res['trust'] >= 3,
+                'locked': res['locked'], 'changed': res['changed']}
 
     @app.post('/api/files/{file_id}/faces')
     def api_add_manual_face(file_id: int, body: ManualFaceBody):

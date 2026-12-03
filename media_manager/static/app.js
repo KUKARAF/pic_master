@@ -568,6 +568,55 @@
     btn.addEventListener('contextmenu', function (e) { e.preventDefault(); e.stopPropagation(); bump(-1); });
   };
 
+  /* Render a padlock button from an anchor flag: closed (locked) when the face is
+     an anchor, open when it isn't. Keeps data-is-anchor in sync so a later click
+     knows which way to toggle. */
+  window.renderAnchorLock = function (btn, isAnchor) {
+    btn.dataset.isAnchor = isAnchor ? '1' : '0';
+    btn.classList.toggle('is-anchor', !!isAnchor);
+    btn.textContent = isAnchor ? '🔒' : '🔓';
+    btn.title = isAnchor
+      ? 'Anchor: a hand-confirmed reference face for face-cleanup. Click to un-anchor.'
+      : 'Click to set as an anchor (a hand-confirmed reference face for face-cleanup)';
+  };
+
+  /* Anchor padlock toggle — the /photo page's way to flip a named face's trust-3
+     "anchor" status (see person_cleanup.py / /person/{name}/cleanup) one face at a
+     time, via POST /api/faces/{ref}/anchor {anchor: bool}. A face set by hand
+     directly (never "picked" through the cleanup page) is locked and can be set
+     but not un-set — the server reports {locked:true, changed:false} and this just
+     toasts the same message the cleanup page uses, leaving the icon alone. */
+  window.wireAnchorButton = function (btn, endpoint) {
+    btn.addEventListener('click', function (e) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (btn.disabled) return;
+      var next = btn.dataset.isAnchor !== '1';
+      btn.disabled = true;
+      fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ anchor: next }),
+      })
+        .then(function (r) {
+          if (!r.ok) return r.json().then(function (e2) { throw new Error(e2.detail || r.status); });
+          return r.json();
+        })
+        .then(function (data) {
+          btn.disabled = false;
+          if (data.locked && !data.changed) {
+            if (window.showToast) showToast('Set by hand: always an anchor');
+            return;
+          }
+          window.renderAnchorLock(btn, data.is_anchor);
+        })
+        .catch(function (err) {
+          btn.disabled = false;
+          if (window.showToast) showToast('Failed to update anchor: ' + err.message);
+        });
+    });
+  };
+
   /* Warning bell — populated on every page load, independent of photo context */
   var warnBadge = document.getElementById('warn-badge');
   var warnList = document.getElementById('warn-list');
@@ -5520,6 +5569,11 @@
   /* Named-face favorite hearts */
   document.querySelectorAll('.face-heart-btn').forEach(function (btn) {
     wireHeartButton(btn, '/api/faces/' + btn.dataset.faceRef + '/favorite');
+  });
+
+  /* Named-face anchor padlocks */
+  document.querySelectorAll('.face-anchor-btn').forEach(function (btn) {
+    wireAnchorButton(btn, '/api/faces/' + btn.dataset.faceRef + '/anchor');
   });
 
   /* Age & gender estimation (experimental, MiVOLO via isolated venv — see

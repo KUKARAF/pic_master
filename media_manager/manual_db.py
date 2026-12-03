@@ -3299,6 +3299,58 @@ class ManualDB(ThreadLocalDB):
             self._face_ver += 1
         return {'picked': picked, 'demoted': demoted}
 
+    def set_face_anchor(self, manual_face_id, anchor):
+        """Toggle exactly ONE face's anchor status, without touching its identity or any
+        other face of the same person — the padlock on /photo. Same bookkeeping as
+        set_cleanup_anchors (picking promotes to trust 3 and remembers the prior tier in
+        person_cleanup_anchors so un-picking restores it exactly), just scoped to a single
+        face instead of replacing a person's whole picked set.
+
+        Raises ValueError if the face doesn't exist or has no identity (nothing to anchor).
+        Returns {'trust': new/unchanged trust, 'locked': bool, 'changed': bool}:
+          locked=True means this face is a hand-set anchor that was never "picked" via the
+          cleanup page (e.g. named directly, or favorited/a profile picture) — same as
+          cleanup_person.html's own locked faces, it can be set anchor but not un-set here."""
+        from media_manager import person_cleanup as pc
+        cur = self.conn.cursor()
+        fid = int(manual_face_id)
+        cur.execute('SELECT * FROM faces WHERE id = ?', (fid,))
+        row = cur.fetchone()
+        if row is None:
+            raise ValueError('face not found')
+        identity = row['identity']
+        if identity is None:
+            raise ValueError('face has no identity')
+        t = pc.face_trust(row)
+        try:
+            if anchor:
+                if t >= pc.TRUST_MANUAL:
+                    return {'trust': t, 'locked': False, 'changed': False}
+                now = int(time.time())
+                cur.execute('INSERT OR REPLACE INTO person_cleanup_anchors '
+                            '(identity, face_id, created_at, prev_trust, prev_origin) VALUES (?,?,?,?,?)',
+                            (identity, fid, now, t, row['origin']))
+                cur.execute("UPDATE faces SET trust = 3, origin = 'human' WHERE id = ?", (fid,))
+                self.conn.commit()
+                self._face_ver += 1
+                return {'trust': 3, 'locked': False, 'changed': True}
+            if t < pc.TRUST_MANUAL:
+                return {'trust': t, 'locked': False, 'changed': False}
+            cur.execute('SELECT prev_trust, prev_origin FROM person_cleanup_anchors '
+                        'WHERE identity = ? AND face_id = ? AND prev_trust IS NOT NULL', (identity, fid))
+            rec = cur.fetchone()
+            if rec is None or row['favorite'] or row['profile_at']:
+                return {'trust': t, 'locked': True, 'changed': False}
+            pt, po = rec[0], rec[1]
+            cur.execute('UPDATE faces SET trust = ?, origin = ? WHERE id = ?', (pt, po, fid))
+            cur.execute('DELETE FROM person_cleanup_anchors WHERE identity = ? AND face_id = ?', (identity, fid))
+            self.conn.commit()
+            self._face_ver += 1
+            return {'trust': pt, 'locked': False, 'changed': True}
+        except Exception:
+            self.conn.rollback()
+            raise
+
     @staticmethod
     def _row_to_json(row):
         import base64
@@ -3584,10 +3636,13 @@ class ManualDB(ThreadLocalDB):
     def get_faces_for_file(self, checksum):
         """Non-rejected face rows for a file — feeds the photo-page face chips.
         Includes frame-specific rows alongside whole-file ones; frame_index in the
-        result lets the UI badge frame-specific detections."""
+        result lets the UI badge frame-specific detections. Includes trust/origin/
+        reviewed_ok/profile_at so the caller can read each face's anchor tier via
+        person_cleanup.face_trust (the padlock on /photo)."""
         cur = self.conn.cursor()
         cur.execute(
-            'SELECT id, x1,y1,x2,y2, identity, bbox_source, source_face_id, frame_index, favorite, rotation FROM faces '
+            'SELECT id, x1,y1,x2,y2, identity, bbox_source, source_face_id, frame_index, favorite, rotation, '
+            'trust, origin, reviewed_ok, profile_at FROM faces '
             'WHERE checksum = ? AND rejected = 0 ORDER BY id',
             (checksum,)
         )
