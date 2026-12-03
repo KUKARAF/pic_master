@@ -33,7 +33,24 @@
   isMember(card) is true, or after 50 consecutive auto-approvals (toggle is switched
   off and the user must re-tick it).
   Default thresholds: 0.65 on the tag, set and category pages.
+  Grouped 'set' cards (card.kind === 'set', see group_sets_toggle below) are NEVER
+  auto-approved: they write to every photo of the set, so they always wait for a
+  manual decision (enforced inside arm(); isMember/getScore are not consulted).
 #}
+{#
+  group_sets_toggle(prefix)
+  =========================
+  The "Group sets" checkbox (id {prefix}-group-sets), TICKED by default. Page script:
+    const grp = wireGroupSetsToggle({prefix, kind, onChange: () => stack.reset()});
+    fetchMoreUrl: ... + grp.query()      // appends &group_sets=true|false
+  Cards with kind 'set' then need renderCard -> swipeSetCardView(card, actionHtml) and
+  onConfirm/onReject/onUndo -> swipeSetCardOps(kind, keyFn) (all in app.js); see
+  search.html / category_detail.html. Backend contract: media_manager/set_grouping.py.
+#}
+{% macro group_sets_toggle(prefix) %}<label class="sub" style="display:flex;align-items:center;gap:8px;margin-bottom:10px;" title="Collapse suggested photos that share a set into one card; approving it applies to every photo of the set.">
+  <input type="checkbox" id="{{ prefix }}-group-sets" checked>
+  Group sets
+</label>{% endmacro %}
 {% macro swipe_controls(prefix, default_threshold=0.65, buffer=True, auto=True) %}{% if buffer %}<label class="sub" style="display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
   Keep searching until
   <input type="range" id="{{ prefix }}-buffer-size-slider" min="10" max="200" step="10" value="10">

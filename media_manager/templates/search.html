@@ -72,6 +72,7 @@
     <div class="swipe-stack-wrap" id="tag-swipe-stack" style="display:none;"></div>
     {# Tag suggestions: auto-approve threshold default 0.65 (match score). #}
     {{ macros.swipe_controls('tag', 0.65) }}
+    {{ macros.group_sets_toggle('tag') }}
     {{ macros.temp_steering('tag', tag) }}
   </div>
 
@@ -264,6 +265,10 @@ document.querySelectorAll('.tag-cancel-btn').forEach(function(btn) {
     getStack: function() { return tagStack; },
     // YOLO/SigLIP/DINO scores are on different scales; the threshold applies to whichever is shown.
   });
+  // 'Group sets' (default review only): candidates sharing a set become one 'set' card.
+  const groupCtl = window.wireGroupSetsToggle({ prefix: 'tag', kind: 'tag',
+    onChange: function() { if (tagStack && tagStack.reset) tagStack.reset(); } });
+  const setOps = window.swipeSetCardOps('tag', function() { return tagLabel; });
   const chooser = document.getElementById('tag-review-chooser');
   const stackWrap = document.getElementById('tag-swipe-stack');
 
@@ -284,10 +289,15 @@ document.querySelectorAll('.tag-cancel-btn').forEach(function(btn) {
           params.set('bias_file_id', biasKey);
           params.set('bias', biasAction);
         }
+        params.set('group_sets', groupCtl.enabled() ? 'true' : 'false');
         return '/api/tags/' + encodeURIComponent(tagLabel) + '/suggestions/next?' + params.toString() +
           (window.tempSteeringQuery ? window.tempSteeringQuery() : '');
       },
+      biasKeyFor: function(card) { return String(card.file_id); },
       renderCard: function(card) {
+        if (window.isSetCard(card)) {
+          return window.swipeSetCardView(card, 'Tag <strong>' + escapeHtml(tagLabel) + '</strong>');
+        }
         return {
           imageUrl: '/thumb/' + card.file_id,
           questionHtml: 'Does this have <strong>' + escapeHtml(tagLabel) + '</strong>?',
@@ -302,6 +312,7 @@ document.querySelectorAll('.tag-cancel-btn').forEach(function(btn) {
       // data: confirm = positive region, reject = region hard-negative.
       // No box anywhere → whole-image tag.
       onConfirm: function(card) {
+        if (window.isSetCard(card)) return setOps.confirm(card);
         if (card.bbox && card.bbox.length === 4) {
           return { url: '/api/files/' + card.file_id + '/tags/region', method: 'POST',
             body: { label: tagLabel, bbox: card.bbox, normalized: true, polarity: 'positive',
@@ -311,6 +322,7 @@ document.querySelectorAll('.tag-cancel-btn').forEach(function(btn) {
           body: { tag: tagLabel, polarity: 'positive' } };
       },
       onReject: function(card) {
+        if (window.isSetCard(card)) return setOps.reject(card);
         if (card.bbox && card.bbox.length === 4) {
           return { url: '/api/files/' + card.file_id + '/tags/region', method: 'POST',
             body: { label: tagLabel, bbox: card.bbox, normalized: true, polarity: 'negative',
@@ -320,6 +332,7 @@ document.querySelectorAll('.tag-cancel-btn').forEach(function(btn) {
           body: { tag: tagLabel, polarity: 'negative' } };
       },
       onUndo: function(card, action) {
+        if (window.isSetCard(card)) return setOps.undo(card, action);
         const polarity = action === 'confirm' ? 'positive' : 'negative';
         const params = new URLSearchParams({ label: tagLabel, polarity: polarity });
         if (card.bbox && card.bbox.length === 4) params.set('spatial', 'true');

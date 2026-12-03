@@ -25,6 +25,7 @@
 </div>
 {# Category suggestions: threshold default 0.65 (cosine similarity, same as find_person). #}
 {{ macros.swipe_controls('category', 0.65) }}
+{{ macros.group_sets_toggle('category') }}
 
 {% if files %}
 <div class="grid" data-queue-source="Category: {{ category.name }}">
@@ -128,6 +129,10 @@
     prefix: 'category', kind: 'category', defaultThreshold: 0.65,
     getStack: function() { return stack; },
   });
+  // 'Group sets': candidates sharing a set become one 'set' card (bulk approve/reject).
+  const groupCtl = window.wireGroupSetsToggle({ prefix: 'category', kind: 'category',
+    onChange: function() { if (stack) stack.reset(); } });
+  const setOps = window.swipeSetCardOps('category', function() { return categoryId; });
 
   const stack = window.initSwipeStack({
     stackElId: 'category-swipe-stack',
@@ -137,24 +142,27 @@
     bufferSize: swipeCtl.bufferSize(),
     onTopCardChange: swipeCtl.onTopCardChange,
     fetchMoreUrl: (excludeSet, biasKey, biasAction, need) =>
-      `/api/categories/${categoryId}/suggestions/next?count=${need || 10}${window.tempSteeringQuery ? window.tempSteeringQuery() : ''}`,
-    renderCard: (card) => ({
+      `/api/categories/${categoryId}/suggestions/next?count=${need || 10}${groupCtl.query()}${window.tempSteeringQuery ? window.tempSteeringQuery() : ''}`,
+    biasKeyFor: (card) => String(card.file_id),
+    renderCard: (card) => window.isSetCard(card)
+      ? window.swipeSetCardView(card, `Add <strong>${escapeHtml(categoryName)}</strong>`)
+      : ({
       imageUrl: `/thumb/${card.file_id}`,
       questionHtml: `Does this belong in <strong>${escapeHtml(categoryName)}</strong>?`,
       scoreText: `similarity ${card.score.toFixed(2)}`,
       metaHtml: swipeCardMeta(card),
       originalUrl: `/photo/${card.file_id}`,
     }),
-    onConfirm: (card) => ({
+    onConfirm: (card) => window.isSetCard(card) ? setOps.confirm(card) : ({
       url: `/api/files/${card.file_id}/categories`,
       method: 'POST',
       body: { category_id: categoryId },
     }),
-    onReject: (card) => ({
+    onReject: (card) => window.isSetCard(card) ? setOps.reject(card) : ({
       url: `/api/files/${card.file_id}/categories/${categoryId}/exclude`,
       method: 'POST',
     }),
-    onUndo: (card, action) => action === 'confirm'
+    onUndo: (card, action) => window.isSetCard(card) ? setOps.undo(card, action) : action === 'confirm'
       ? { url: `/api/files/${card.file_id}/categories/${categoryId}`, method: 'DELETE' }
       : { url: `/api/files/${card.file_id}/categories/${categoryId}/exclude`, method: 'DELETE' },
     emptyStateHtml: 'No more suggestions for this category right now.<br>'

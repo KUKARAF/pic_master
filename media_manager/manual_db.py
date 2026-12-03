@@ -2602,6 +2602,89 @@ class ManualDB(ThreadLocalDB):
         return result
 
     # ------------------------------------------------------------------
+    # Bulk decisions for a whole-set swipe card (see web.py group_sets).
+    # Each is ONE transaction and returns the checksums it actually changed, so
+    # the undo can reverse exactly those and nothing a user had set before.
+    # ------------------------------------------------------------------
+
+    def bulk_add_whole_tag(self, checksums, label, polarity='positive'):
+        """Whole-image tag `label` on every checksum that has NO whole-image,
+        non-frame row for this label yet (either polarity: an earlier human decision
+        is never overwritten). One commit. Returns the checksums written."""
+        checksums = list(dict.fromkeys(checksums))
+        if not checksums:
+            return []
+        tag_id = self._find_or_create_tag(label.strip())
+        cur = self.conn.cursor()
+        have = set()
+        for chunk in self._chunked(checksums):
+            ph = ','.join('?' for _ in chunk)
+            cur.execute(f'SELECT DISTINCT checksum FROM file_tags WHERE tag_id = ? AND x1 IS NULL '
+                        f'AND frame_index IS NULL AND checksum IN ({ph})', (tag_id, *chunk))
+            have.update(r[0] for r in cur.fetchall())
+        todo = [c for c in checksums if c not in have]
+        now = int(time.time())
+        cur.executemany(
+            'INSERT INTO file_tags (checksum, tag_id, polarity, x1,y1,x2,y2, image_width,image_height, created_at, frame_index) '
+            'VALUES (?,?,?,NULL,NULL,NULL,NULL,NULL,NULL,?,NULL)',
+            [(c, tag_id, polarity, now) for c in todo])
+        self.conn.commit()
+        return todo
+
+    def bulk_remove_whole_tag(self, checksums, label, polarity):
+        """Undo of bulk_add_whole_tag: deletes the whole-image, non-frame rows of
+        (label, polarity) on exactly these checksums, one commit."""
+        checksums = list(checksums)
+        cur = self.conn.cursor()
+        row = cur.execute('SELECT id FROM tags WHERE label = ?', (label,)).fetchone()
+        if row is None or not checksums:
+            return
+        for chunk in self._chunked(checksums):
+            ph = ','.join('?' for _ in chunk)
+            cur.execute(f'DELETE FROM file_tags WHERE tag_id = ? AND polarity = ? AND x1 IS NULL '
+                        f'AND frame_index IS NULL AND checksum IN ({ph})', (row[0], polarity, *chunk))
+        self.conn.commit()
+
+    def bulk_set_category(self, checksums, category_id, exclude=False):
+        """Add `category_id` to (or, exclude=True, record a 'not this category' for)
+        every checksum that has neither already; one commit. Returns the checksums
+        written."""
+        checksums = list(dict.fromkeys(checksums))
+        if not checksums:
+            return []
+        cur = self.conn.cursor()
+        skip = set()
+        for table in ('file_categories', 'file_category_exclusions'):
+            for chunk in self._chunked(checksums):
+                ph = ','.join('?' for _ in chunk)
+                cur.execute(f'SELECT checksum FROM {table} WHERE category_id = ? AND checksum IN ({ph})',
+                            (category_id, *chunk))
+                skip.update(r[0] for r in cur.fetchall())
+        todo = [c for c in checksums if c not in skip]
+        table = 'file_category_exclusions' if exclude else 'file_categories'
+        now = int(time.time())
+        cur.executemany(f'INSERT OR IGNORE INTO {table} (checksum, category_id, created_at) VALUES (?, ?, ?)',
+                        [(c, category_id, now) for c in todo])
+        self.conn.commit()
+        if todo and not exclude:
+            self._bump_if_ai_category(category_id)
+        return todo
+
+    def bulk_unset_category(self, checksums, category_id, exclude=False):
+        """Undo of bulk_set_category on exactly these checksums."""
+        checksums = list(checksums)
+        if not checksums:
+            return
+        cur = self.conn.cursor()
+        table = 'file_category_exclusions' if exclude else 'file_categories'
+        for chunk in self._chunked(checksums):
+            ph = ','.join('?' for _ in chunk)
+            cur.execute(f'DELETE FROM {table} WHERE category_id = ? AND checksum IN ({ph})', (category_id, *chunk))
+        self.conn.commit()
+        if not exclude:
+            self._bump_if_ai_category(category_id)
+
+    # ------------------------------------------------------------------
     # Categories
     # ------------------------------------------------------------------
 

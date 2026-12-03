@@ -77,6 +77,7 @@ from media_manager.media_manager import MediaManager, _parse_query, scan_folder
 from media_manager.object_encoder import ObjectEncoder
 from media_manager.remote_tag_trainer import _downscale_jpeg
 from media_manager import cover_photo
+from media_manager.set_grouping import group_cards_by_set
 from media_manager.similarity import adjusted_centroid, fuse_zscores, mean_normalized_centroid, top_k_indices
 from media_manager.swipe_support import bias_reorder
 from media_manager import job_queue
@@ -352,6 +353,18 @@ class LocationBody(BaseModel):
 
 class LocationAssignBody(BaseModel):
     location_id: int
+
+class SetBulkDecisionBody(BaseModel):
+    """POST /api/sets/{set_id}/bulk-decision — a swipe on a grouped 'set' card.
+    kind 'tag' (key = label) | 'category' (key = category id); action 'confirm' |
+    'reject' | 'undo-confirm' | 'undo-reject'. file_ids: for reject the CANDIDATE
+    photos of the card; for the undo actions exactly what the original call
+    returned in applied_file_ids. Ignored for confirm (every member is approved)."""
+    kind: str
+    key: str
+    action: str
+    file_ids: List[int] = []
+
 
 class AdoptSetBody(BaseModel):
     """Body for POST /api/locations/{id}/adopt-set — the location swipe stack's
@@ -8583,8 +8596,94 @@ def create_app(data_root: str) -> FastAPI:
             raise HTTPException(status_code=404, detail='Prompt not found')
         return {'ok': True}
 
+    GROUP_SETS_POOL = 200   # candidate pool size when grouping (a set needs its siblings in view)
+
+    def _eligible_set_rows(set_id):
+        """Current file rows of a set's members that a BULK action may touch: one row per
+        checksum, minus hidden files, captured video stills (a still never gets an
+        action on its own; it follows its video) and trashed files."""
+        checksums = manual.get_files_by_set(set_id, limit=1000000)
+        stills = manual.get_all_frame_capture_parents()
+        trashed = manual.get_trashed_checksums(checksums)
+        out, seen = [], set()
+        for r in db.get_files_by_checksums(checksums):
+            cs = r['checksum']
+            if cs in seen or cs in stills or cs in trashed or r['hidden']:
+                continue
+            seen.add(cs)
+            out.append(r)
+        return out
+
+    def _group_cards_by_set(raw_cards, count, exclude_refs=()):
+        """The 'Group sets' step shared by the tag/category (and, next, studio/location)
+        suggestion endpoints. `raw_cards` are the individual ranked candidate cards
+        ({'ref','file_id','score',...}); returns <= `count` mixed cards, best score
+        first, where candidates sharing a set became one 'set' card (contract in
+        media_manager/set_grouping.py). 'set:<id>' entries in `exclude_refs` (sets the
+        client already decided or skipped) drop every candidate that belongs to them,
+        so a decided set's photos never come back as individuals."""
+        if not raw_cards:
+            return []
+        rows = {r['id']: r['checksum'] for r in db.get_files_by_ids([c['file_id'] for c in raw_cards])}
+        sets_map = manual.get_sets_for_checksums(list(rows.values()))
+        sets_by_file = {fid: sets_map.get(cs, []) for fid, cs in rows.items()}
+        gone = {int(x[4:]) for x in exclude_refs if x.startswith('set:') and x[4:].isdigit()}
+        if gone:
+            raw_cards = [c for c in raw_cards
+                         if not any(s['id'] in gone for s in sets_by_file.get(c['file_id'], []))]
+        return group_cards_by_set(
+            raw_cards, sets_by_file,
+            member_count=lambda sid: len(_eligible_set_rows(sid)))[:count]
+
+    @app.post('/api/sets/{set_id}/bulk-decision')
+    def api_set_bulk_decision(set_id: int, body: SetBulkDecisionBody):
+        """Whole-set write behind a grouped swipe card (see _group_cards_by_set).
+        confirm: the tag/category goes onto EVERY eligible member (_eligible_set_rows) that
+        has no decision for it yet; reject: the negative / exclusion is recorded for the
+        CANDIDATE `file_ids` only (never unrelated members); undo-*: reverses exactly
+        the `file_ids` a previous call returned. One transaction each. Returns
+        {'applied_file_ids': [...]} - the photos actually changed."""
+        if manual.get_set(set_id) is None:
+            raise HTTPException(status_code=404, detail='Set not found')
+        if body.kind not in ('tag', 'category') or body.action not in ('confirm', 'reject', 'undo-confirm', 'undo-reject'):
+            raise HTTPException(status_code=400, detail='Unknown kind/action')
+        category_id = None
+        if body.kind == 'category':
+            if not body.key.isdigit() or manual.get_category(int(body.key)) is None:
+                raise HTTPException(status_code=404, detail='Category not found')
+            category_id = int(body.key)
+        elif not body.key.strip():
+            raise HTTPException(status_code=400, detail='Label must not be empty')
+        rows = _eligible_set_rows(set_id)
+        if body.action == 'confirm':
+            chosen = rows
+        else:
+            wanted = set(body.file_ids)
+            chosen = [r for r in rows if r['id'] in wanted]
+        by_cs = {r['checksum']: r for r in chosen}
+        checksums = list(by_cs)
+        undo = body.action.startswith('undo-')
+        negative = body.action.endswith('reject')
+        if body.kind == 'tag':
+            polarity = 'negative' if negative else 'positive'
+            if undo:
+                manual.bulk_remove_whole_tag(checksums, body.key, polarity)
+                done = checksums
+            else:
+                done = manual.bulk_add_whole_tag(checksums, body.key, polarity)
+                if negative:
+                    for cs in done:
+                        db.remove_detection(by_cs[cs]['id'], body.key)
+        else:
+            if undo:
+                manual.bulk_unset_category(checksums, category_id, exclude=negative)
+                done = checksums
+            else:
+                done = manual.bulk_set_category(checksums, category_id, exclude=negative)
+        return {'applied_file_ids': [by_cs[cs]['id'] for cs in done]}
+
     def _next_tag_suggestions(label, count, exclude_ids, bias_file_id=None, bias=None, model=TAG_DEFAULT_SPACE,
-                              temp_pos=None, temp_neg=None):
+                              temp_pos=None, temp_neg=None, group_sets=False, exclude_refs=()):
         """Rank not-yet-decided files against the Rocchio-adjusted centroid of files
         already positively tagged `label`, pulled AWAY from the mean direction of files
         explicitly rejected for this label (whole-image negative rows), in embedding
@@ -8611,7 +8710,11 @@ def create_app(data_root: str) -> FastAPI:
         in as extra always-present positives/negatives, exactly like a
         confirmed/rejected photo would be — this is what lets a brand-new label
         with zero confirmed examples yet still rank sensibly from the first
-        swipe, as long as it has at least one positive prompt saved."""
+        swipe, as long as it has at least one positive prompt saved.
+
+        group_sets=True collapses candidates sharing a set into one 'set' card
+        (see _group_cards_by_set); `exclude_refs` carries the 'set:<id>' refs the
+        client has already decided so those sets' photos are not re-dealt."""
 
         if model not in TAG_SPACE_MODELS:
             raise HTTPException(status_code=400, detail=f'Unknown model {model!r}')
@@ -8631,7 +8734,8 @@ def create_app(data_root: str) -> FastAPI:
 
         decided = manual.get_decided_checksums_for_tag(label)
 
-        pool = _tag_space_rank(model, centroid, decided, exclude_ids, max(count * 3, count))
+        pool = _tag_space_rank(model, centroid, decided, exclude_ids,
+                               max(count * 10, GROUP_SETS_POOL) if group_sets else max(count * 3, count))
         if bias_file_id is not None and bias in ('confirm', 'reject'):
             bias_rows = _tag_space_member_embeddings(model, [bias_file_id])
             if bias_rows:
@@ -8640,19 +8744,25 @@ def create_app(data_root: str) -> FastAPI:
                 ids_, _cs, matrix = getattr(db, f'get_{model}_embeddings_matrix')()
                 pos = {int(f): i for i, f in enumerate(ids_)}
                 pool.sort(key=lambda it: it[1] + sign * float(matrix[pos[it[0]]].dot(bias_vec)), reverse=True)
-        return _attach_tag_bbox(_attach_file_meta([
-            {'ref': str(fid), 'file_id': fid, 'label': label, 'score': round(score, 3)}
-            for fid, score in pool[:count]
-        ]), label)
+        raw = [{'ref': str(fid), 'file_id': fid, 'label': label, 'score': round(score, 3)}
+               for fid, score in pool]
+        if group_sets:
+            cards = _attach_tag_bbox(_attach_file_meta(_group_cards_by_set(raw, count, exclude_refs)), label)
+            for c in cards:
+                if c.get('kind') == 'set':  # a set card writes whole-image tags, never a region
+                    c.pop('bbox', None)
+            return cards
+        return _attach_tag_bbox(_attach_file_meta(raw[:count]), label)
 
     @app.post('/api/tags/{label}/suggestions/next')
     def api_next_tag_suggestions(label: str, body: SwipeExcludeBody, count: int = 10,
                                   bias_file_id: str = '', bias: str = '', model: str = TAG_DEFAULT_SPACE,
-                                  temp_pos: str = '', temp_neg: str = ''):
+                                  temp_pos: str = '', temp_neg: str = '', group_sets: bool = True):
         exclude_ids = {int(x) for x in body.exclude if x.isdigit()}
         bias_id = int(bias_file_id) if bias_file_id.strip().isdigit() else None
         cards = _next_tag_suggestions(label, count, exclude_ids, bias_id, bias or None, model=model,
-                                      temp_pos=temp_pos, temp_neg=temp_neg)
+                                      temp_pos=temp_pos, temp_neg=temp_neg,
+                                      group_sets=group_sets, exclude_refs=body.exclude)
         return {'cards': cards}
 
     # ------------------------------------------------------------------
@@ -10601,7 +10711,7 @@ def create_app(data_root: str) -> FastAPI:
         return {'ok': True}
 
     def _next_category_suggestions(category_id, count, exclude_refs, model='siglip',
-                                   temp_pos=None, temp_neg=None):
+                                   temp_pos=None, temp_neg=None, group_sets=False):
         """Rank currently-unresolved-or-differently-resolved files against this ONE
         category's centroid, interactive/one-at-a-time instead of batch-write. Returns up
         to `count` dicts, best score first: [{'ref': str, 'file_id': int, 'score': float}, ...].
@@ -10656,10 +10766,11 @@ def create_app(data_root: str) -> FastAPI:
         pool = _topk_pool_in_space(
             model, centroid, already_has_this | set(rejected_for_this) | set(ai_all),
             lambda items: [i for i in items if f"file:{i[0][0]}" not in exclude_refs])
-        return _attach_file_meta([
-            {'ref': f"file:{fid}", 'file_id': fid, 'score': round(score, 3)}
-            for (fid, _path, _cs), score in pool[:count]
-        ])
+        raw = [{'ref': f"file:{fid}", 'file_id': fid, 'score': round(score, 3)}
+               for (fid, _path, _cs), score in pool]
+        if group_sets:
+            return _attach_file_meta(_group_cards_by_set(raw, count, exclude_refs))
+        return _attach_file_meta(raw[:count])
 
     @app.get('/categories/{category_id}', response_class=HTMLResponse)
     def category_detail_page(request: Request, category_id: int, sort: str = 'added', order: str = 'desc'):
@@ -10685,12 +10796,13 @@ def create_app(data_root: str) -> FastAPI:
 
     @app.post('/api/categories/{category_id}/suggestions/next')
     def api_next_category_suggestions(category_id: int, body: SwipeExcludeBody, count: int = 10,
-                                      model: str = 'siglip', temp_pos: str = '', temp_neg: str = ''):
+                                      model: str = 'siglip', temp_pos: str = '', temp_neg: str = '',
+                                      group_sets: bool = True):
         if manual.get_category(category_id) is None:
             raise HTTPException(status_code=404, detail='Category not found')
         exclude_refs = set(body.exclude)
         cards = _next_category_suggestions(category_id, count, exclude_refs, model=model,
-                                             temp_pos=temp_pos, temp_neg=temp_neg)
+                                             temp_pos=temp_pos, temp_neg=temp_neg, group_sets=group_sets)
         return {'cards': cards}
 
     # ------------------------------------------------------------------

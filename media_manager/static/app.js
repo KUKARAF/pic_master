@@ -439,6 +439,76 @@
     });
   };
 
+  // "Group sets" checkbox for swipe pages (markup: _macros.html group_sets_toggle).
+  // Ticked by default; the choice is remembered per page `kind` in localStorage once
+  // the user changes it. opts: {prefix, kind, onChange(enabled)} - the page's onChange
+  // should reset() its stack so the refetch uses the new value. Returns
+  // {enabled(), query()}; query() is '&group_sets=true|false' to append to the
+  // suggestion URL (the endpoints default to true when it is absent).
+  window.wireGroupSetsToggle = function (opts) {
+    const cb = document.getElementById(opts.prefix + '-group-sets');
+    const key = 'mm_swipe_group_sets_' + (opts.kind || opts.prefix);
+    function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+    if (cb) {
+      cb.checked = lsGet(key) !== '0';
+      cb.addEventListener('change', function () {
+        try { localStorage.setItem(key, cb.checked ? '1' : '0'); } catch (e) {}
+        if (opts.onChange) opts.onChange(cb.checked);
+      });
+    }
+    const enabled = function () { return cb ? cb.checked : true; };
+    return { enabled: enabled, query: function () { return '&group_sets=' + (enabled() ? 'true' : 'false'); } };
+  };
+
+  // Grouped 'set' suggestion cards (see media_manager/set_grouping.py for the card
+  // contract). isSetCard(card) -> kind === 'set'.
+  window.isSetCard = function (card) { return !!card && card.kind === 'set'; };
+
+  // renderCard() result for a set card. `actionHtml` is the sentence naming what
+  // approving does, e.g. 'Tag <strong>beach</strong>'; the "ALL N photos" warning is added here.
+  window.swipeSetCardView = function (card, actionHtml) {
+    const n = card.member_count, m = card.candidate_count;
+    const badge = '<span class="swipe-set-badge" style="display:inline-block;background:#1d4ed8;color:#fff;' +
+      'border-radius:10px;padding:1px 8px;font-size:0.8em;font-weight:600;margin-right:6px;">Set · ' +
+      n + ' photos · ' + m + ' suggested</span>';
+    const thumbs = (card.preview_file_ids || []).map(function (id) {
+      return '<img src="/thumb/' + id + '" alt="" draggable="false" style="height:44px;width:44px;object-fit:cover;border-radius:4px;margin-right:4px;">';
+    }).join('');
+    return {
+      imageUrl: '/thumb/' + card.file_id,
+      questionHtml: badge + '<strong>' + escapeHtml(card.set_name || ('set #' + card.set_id)) + '</strong>' +
+        (card.studio ? ' <span class="sub">(' + escapeHtml(card.studio) + ')</span>' : '') +
+        '<br>' + actionHtml + ' — approving adds <strong>ALL ' + n + ' photos</strong> of this set.',
+      scoreText: 'best match ' + (typeof card.score === 'number' ? card.score.toFixed(2) : ''),
+      metaHtml: thumbs,
+      originalUrl: '/sets/' + card.set_id,
+    };
+  };
+
+  // Network side of a set card's swipe: POST /api/sets/{id}/bulk-decision.
+  // ops = swipeSetCardOps('tag'|'category', () => labelOrCategoryId). Each returns null
+  // so a page can `return isSetCard(card) ? ops.confirm(card) : <individual request>`
+  // (the stack then sends nothing itself). The photos actually changed are kept on the
+  // card so undo reverses exactly those (reject only ever touches the card's CANDIDATES).
+  window.swipeSetCardOps = function (kind, keyFn) {
+    function post(card, action, fileIds) {
+      return fetch('/api/sets/' + card.set_id + '/bulk-decision', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: kind, key: String(keyFn()), action: action, file_ids: fileIds || [] }),
+      }).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(function (d) { return d.applied_file_ids || []; })
+        .catch(function (e) { if (window.showToast) showToast('Set action failed: ' + e.message); return []; });
+    }
+    return {
+      confirm: function (card) { card.__bulk = post(card, 'confirm'); return null; },
+      reject: function (card) { card.__bulk = post(card, 'reject', card.candidate_file_ids); return null; },
+      undo: function (card, action) {
+        (card.__bulk || Promise.resolve([])).then(function (ids) { return post(card, 'undo-' + action, ids); });
+        return null;
+      },
+    };
+  };
+
   // Shared buffer-size slider + auto-approve for every swipe-stack page. Markup:
   // _macros.html swipe_controls(prefix); the contract a page must satisfy is
   // documented in the comment block above that macro.
@@ -502,6 +572,8 @@
     function arm(card) {
       cancel();
       if (!toggle || !toggle.checked || !card) return;
+      // Set cards write in bulk (every photo of the set): manual decision only, ever.
+      if (card.kind === 'set') return;
       const threshold = parseFloat(thr.value);
       const score = getScore(card);
       if (!isFinite(threshold) || typeof score !== 'number' || !isFinite(score) || score < threshold) return;
