@@ -179,6 +179,13 @@ ROTATION_TTA_TRIGGER = 0.72
 # under ROTATION_ALIGN_TOLERANCE (45, where ArcFace's alignment measurably degrades)
 # yet above PCN's ~25 deg angle noise and an ordinary head tilt.
 ROTATION_GATE_ROLL = 30.0
+# Rotation of a face that the upright read could not see at all is the riskiest
+# adoption (a non-face texture read at four angles gets four chances to look like
+# a face, and the resulting garbage vector then matches everything). So it needs a
+# real score, and a detection too weak or too tiny is never rotated at all.
+ROTATION_MIN_ADOPT_SCORE = 0.6
+ROTATION_MIN_DET_SCORE = 0.3
+ROTATION_MIN_FACE_PX = 24
 # Slack around a user-drawn box in embed_bbox. Unchanged default: it is enough for
 # SCRFD to re-find the face (measured 0.77-0.85) while staying tight enough that a
 # neighbouring face in a crowd shot doesn't wander into the crop.
@@ -716,6 +723,12 @@ class FaceDetector:
         if best_k:
             if abs(_kps_angle(best.kps)) >= ROTATION_ALIGN_TOLERANCE:
                 return None  # every read is sideways: flipping would only guess
+            if upright is None and (
+                    float(best.det_score) < ROTATION_MIN_ADOPT_SCORE
+                    or float(best.det_score) < incumbent_score + ROTATION_CORRECT_MARGIN):
+                # Nothing upright to compare with: the rotated read must clear an
+                # absolute floor AND beat the incumbent, else keep the incumbent.
+                return None
             tilted = (upright is None
                       or abs(_kps_angle(upright.kps)) >= ROTATION_ALIGN_TOLERANCE)
             if not tilted and float(best.det_score) < flat_score + ROTATION_CORRECT_MARGIN:
@@ -751,6 +764,12 @@ class FaceDetector:
         import cv2  # hook-allow: lazy — heavy dep (cv2)
         for i, face in enumerate(faces):
             if i in claimed:
+                continue
+            if 0.0 < face['det_score'] < ROTATION_MIN_DET_SCORE:
+                continue  # too weak to be worth rotating: likely not a face at all
+                # (0.0 is the unaligned-fallback marker: that one IS repaired)
+            fb = face['bbox']
+            if min(fb[2] - fb[0], fb[3] - fb[1]) < ROTATION_MIN_FACE_PX:
                 continue
             confident = face['det_score'] >= ROTATION_TTA_TRIGGER
             roll = rolls[i] if rolls is not None and i < len(rolls) else None

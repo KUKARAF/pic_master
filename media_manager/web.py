@@ -94,6 +94,12 @@ from media_manager.category_resolver import (
 # ---------------------------------------------------------------------------
 
 THUMB_SIZE = (400, 400)
+# Bulk "try rotations": a rotated re-embed gets three more chances to look like a
+# match, so it must clear the match threshold by this much, and must come from a
+# real aligned detection (det_score at least ROTATION_MATCH_MIN_DET; 0.0 is
+# embed_bbox's unaligned-resize last resort, a near-random vector).
+ROTATION_MATCH_MARGIN = 0.05
+ROTATION_MATCH_MIN_DET = 0.5
 
 # /near-duplicates scan tolerance → czkawka similar-images max hamming difference (at
 # hash size 16) and similar-videos tolerance.
@@ -7821,18 +7827,22 @@ def create_app(data_root: str) -> FastAPI:
                         continue
                     name, _score = manual.find_matching_identity(emb_bytes, threshold=threshold)
                     rot_used, rot_emb = 0, None
-                    # Second chance: a sideways/upside-down face won't match as stored, so
-                    # re-embed it at each quarter-turn and take the first that matches.
+                    # Second chance: a sideways/upside-down face won't match as stored.
+                    # Evaluate ALL quarter-turns and keep the BEST one, which must clear
+                    # the threshold by ROTATION_MATCH_MARGIN (first-past-the-post tripled
+                    # the false-positive rate and let weak reads become trash hubs).
                     if name is None and try_rotations:
+                        base = threshold if threshold is not None else AUTO_MATCH_THRESHOLD
+                        best_score = None
                         for rot in (1, 2, 3):
-                            remb, _angle = _rotated_face_embedding(f'auto:{face_id}', rot)
-                            if remb is None:
+                            remb, _angle, rdet = _rotated_face_embedding_scored(f'auto:{face_id}', rot)
+                            if remb is None or rdet < ROTATION_MATCH_MIN_DET:
                                 continue
-                            cand, _s = manual.find_matching_identity(
-                                remb.astype('float32').tobytes(), threshold=threshold)
-                            if cand is not None:
-                                name, rot_used, rot_emb = cand, rot, remb
-                                break
+                            cand, sc = manual.find_matching_identity(
+                                remb.astype('float32').tobytes(),
+                                threshold=base + ROTATION_MATCH_MARGIN)
+                            if cand is not None and (best_score is None or sc > best_score):
+                                name, best_score, rot_used, rot_emb = cand, sc, rot, remb
                     if name is None:
                         continue
                     if manual.is_face_negated(face_id, name):
@@ -12057,6 +12067,15 @@ def create_app(data_root: str) -> FastAPI:
         return r['frame_index'] if r is not None else None
 
     def _rotated_face_embedding(face_ref, rotate):
+        emb, angle, _det = _rotated_face_embedding_scored(face_ref, rotate)
+        return emb, angle
+
+    def _rotated_face_embedding_scored(face_ref, rotate):
+        """_rotated_face_embedding plus the re-embed's det_score (0.0 means the
+        detector fell back to the unaligned resize): (emb, angle, det_score)."""
+        return _rotated_face_embedding_impl(face_ref, rotate)
+
+    def _rotated_face_embedding_impl(face_ref, rotate):
         """Re-embed a face from its source image with the region rotated by `rotate`
         quarter-turns clockwise (1/2/3 == 90/180/270°). Lets the naming popup retry a
         face the detector aligned wrong because it was in-plane rotated (someone
@@ -12076,14 +12095,14 @@ def create_app(data_root: str) -> FastAPI:
         and the "rotate 90°" score this feature is judged on was itself meaningless."""
         info = _face_row_info(face_ref)
         if info is None:
-            return None, 0.0
+            return None, 0.0, 0.0
         file_row, bbox_json, _emb, _rotation, _angle = info
         abs_path = _live_abs_path(file_row['id'], file_row['path'])
         if abs_path is None:
-            return None, 0.0
+            return None, 0.0, 0.0
         img = cv2.imread(abs_path)
         if img is None:
-            return None, 0.0
+            return None, 0.0, 0.0
         h, w = img.shape[:2]
         x1, y1, x2, y2 = [float(v) for v in json.loads(bbox_json)]
         bw, bh = x2 - x1, y2 - y1
@@ -12092,7 +12111,7 @@ def create_app(data_root: str) -> FastAPI:
         cx2, cy2 = min(w, int(x2 + px)), min(h, int(y2 + py))
         region = img[cy1:cy2, cx1:cx2]
         if region.size == 0:
-            return None, 0.0
+            return None, 0.0, 0.0
         rotate = (rotate or 0) % 4
         fx1, fy1, fx2, fy2 = x1 - cx1, y1 - cy1, x2 - cx1, y2 - cy1
         rh, rw = region.shape[:2]
@@ -12112,17 +12131,17 @@ def create_app(data_root: str) -> FastAPI:
         try:
             res = _get_face_detector().embed_bbox(region, [fx1, fy1, fx2, fy2], auto_orient=False)
         except Exception:  # hook-allow: broad — a detector/worker hiccup must read as "no re-embed", not a 500 that blanks the list
-            return None, 0.0
+            return None, 0.0, 0.0
         emb = res.get('embedding') if res else None
         if emb is None:
-            return None, 0.0
+            return None, 0.0, 0.0
         emb = np.asarray(emb, dtype=np.float32)
         norm = float(np.linalg.norm(emb))
         # Rotating the region clockwise by t degrees removes t from the roll that is
         # left to correct, so the roll in source coordinates is what the detector still
         # sees inside the rotated region MINUS the quarter-turns already applied.
         angle = _norm_angle(float(res.get('angle') or 0.0) - 90.0 * rotate)
-        return (emb / norm if norm else emb), angle
+        return (emb / norm if norm else emb), angle, float(res.get('det_score') or 0.0)
 
     def _identity_candidates(face_ref, rotate=0, limit=8):
         """The ranked "who is this?" list for ONE face:
