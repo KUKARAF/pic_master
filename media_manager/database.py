@@ -2718,12 +2718,16 @@ class Database(ThreadLocalDB):
 
     # --- Face group review (see face_clusters.py / web.py face_group_job) ----------
 
-    def list_face_group_candidates(self):
+    def list_face_group_candidates(self, min_det=0.5, min_face_px=40):
         """[(face_id, file_id)] for every face the group review may offer: a real
         detection (non-empty bbox + embedding), not decided in manual.db (handled = 0),
         and on a file not flagged damaged. Trashed files are filtered by the caller
         (trash lives in manual.db). Captured video stills are INCLUDED on purpose; the
-        web layer collapses their cards to the source video."""
+        web layer collapses their cards to the source video.
+
+        Quality floor so junk never forms or gets approved in a group: det_score >=
+        `min_det` (0.0 is the unaligned last-resort embedding, near-random) and the
+        shorter bbox side >= `min_face_px` pixels."""
         cur = self.conn.cursor()
         cur.execute("""
             SELECT fa.id, fa.file_id FROM faces fa
@@ -2731,8 +2735,11 @@ class Database(ThreadLocalDB):
             WHERE fa.identity IS NULL AND fa.handled = 0
               AND fa.embedding != x'' AND fa.bbox != '[]'
               AND f.broken IS NULL
+              AND fa.det_score >= ?
+              AND MIN(json_extract(fa.bbox, '$[2]') - json_extract(fa.bbox, '$[0]'),
+                      json_extract(fa.bbox, '$[3]') - json_extract(fa.bbox, '$[1]')) >= ?
             ORDER BY fa.id
-        """)
+        """, (float(min_det), float(min_face_px)))
         return [(r[0], r[1]) for r in cur.fetchall()]
 
     def filter_open_faces(self, face_ids):

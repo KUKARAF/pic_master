@@ -104,7 +104,7 @@ def test_next_biggest_first_and_skip(env):
     assert client.get('/api/face-groups/next?threshold=0.9').json()['group'] is None  # nothing cached
 
 
-def test_approve_confirms_trust2_and_removes_group(env):
+def test_approve_names_at_non_reference_trust_and_removes_group(env):
     app, client, faces, (db, manual) = env
     _compute(client)
     g = client.get('/api/face-groups/next?threshold=0.55').json()['group']
@@ -114,7 +114,7 @@ def test_approve_confirms_trust2_and_removes_group(env):
     assert r.json() == {'approved': 5, 'skipped': 0, 'name': 'Alice'}
     rows = manual.conn.execute(
         "SELECT trust, origin, source_face_id FROM faces WHERE identity = 'Alice'").fetchall()
-    assert len(rows) == 5 and {r_[0] for r_ in rows} == {2} and {r_[1] for r_ in rows} == {'human'}
+    assert len(rows) == 5 and {r_[0] for r_ in rows} == {1}   # named, never a reference
     assert {r_[2] for r_ in rows} == set(keep)
     handled = {r_[0] for r_ in db.conn.execute('SELECT id FROM faces WHERE handled = 1')}
     assert set(keep) <= handled
@@ -420,3 +420,47 @@ def test_group_served_whole_above_old_200_cap(env, monkeypatch):
     src = open(__import__('media_manager.web', fromlist=['x']).__file__).read()
     m = _re.search(r'FACE_GROUP_MAX_FACES = (\d+)', src)
     assert m and int(m.group(1)) >= 5000
+
+
+def test_anchored_face_is_reference_and_group_faces_are_not(env):
+    _app, client, faces, (db, manual) = env
+    _compute(client)
+    g = client.get('/api/face-groups/next?threshold=0.55').json()['group']
+    keep = faces[0]
+    r = client.post('/api/face-groups/%d/approve' % g['id'],
+                    json={'name': 'Alice', 'face_ids': keep, 'anchor_face_id': keep[0]})
+    assert r.status_code == 200, r.text
+    rows = {r_[0]: r_[1] for r_ in manual.conn.execute(
+        "SELECT source_face_id, trust FROM faces WHERE identity = 'Alice'")}
+    assert rows[keep[0]] == 3 and {v for k, v in rows.items() if k != keep[0]} == {1}
+    names, matrix, _w = manual.get_trusted_face_matrix()
+    assert names == ['Alice'] and matrix.shape[0] == 1      # only the anchor is a reference
+
+
+def test_zero_anchor_identity_still_matches(env):
+    _app, client, faces, (db, manual) = env
+    _compute(client)
+    g = client.get('/api/face-groups/next?threshold=0.55').json()['group']
+    client.post('/api/face-groups/%d/approve' % g['id'], json={'name': 'Alice', 'face_ids': faces[0]})
+    names, matrix, _w = manual.get_trusted_face_matrix()
+    assert names.count('Alice') == 6 and matrix.shape[0] == 6
+    emb = db.conn.execute('SELECT embedding FROM faces WHERE id = ?', (faces[0][0],)).fetchone()[0]
+    assert manual.find_matching_identity(emb)[0] == 'Alice'
+
+
+def test_quality_filter_excludes_junk_faces(env):
+    _app, _client, faces, (db, _manual) = env
+    base = {c[0] for c in db.list_face_group_candidates()}
+    assert set(faces[0]) <= base
+    emb = _unit(np.ones(D)).tobytes()
+    fid = db.upsert_file_path('junk.jpg', 'ffffff01', size=10)
+    db.conn.commit()
+    db.add_manual_face(fid, [1, 1, 60, 60], emb, 0.0)           # det_score 0 fallback
+    fid2 = db.upsert_file_path('tiny.jpg', 'ffffff02', size=10)
+    db.conn.commit()
+    db.add_manual_face(fid2, [1, 1, 20, 20], emb, 0.9)          # tiny box
+    db.conn.commit()
+    ids = {r[0] for r in db.conn.execute('SELECT id FROM faces WHERE file_id IN (?, ?)', (fid, fid2))}
+    assert len(ids) == 2
+    got = {c[0] for c in db.list_face_group_candidates()}
+    assert got == base and not (ids & got)

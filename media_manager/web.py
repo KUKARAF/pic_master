@@ -99,6 +99,10 @@ THUMB_SIZE = (400, 400)
 # embed_bbox's unaligned-resize last resort, a near-random vector).
 ROTATION_MATCH_MARGIN = 0.05
 ROTATION_MATCH_MIN_DET = 0.5
+# Face-group review quality floor (see Database.list_face_group_candidates): same det_score
+# floor as the rotation match, and a minimum shorter box side in pixels.
+FACE_GROUP_MIN_DET = ROTATION_MATCH_MIN_DET
+FACE_GROUP_MIN_FACE_PX = 40
 
 # /near-duplicates scan tolerance → czkawka similar-images max hamming difference (at
 # hash size 16) and similar-videos tolerance.
@@ -160,6 +164,9 @@ class FaceGroupApproveBody(BaseModel):
     # never edited). Only then may approve replace a placeholder name that is already
     # taken; a typed name is always used exactly as typed.
     auto: bool = False
+    # Optional: one of `face_ids` (a media.db face id) to also make an ANCHOR (the same
+    # hand-set trust-3 state as the /photo padlock). Group approval alone never does.
+    anchor_face_id: Optional[int] = None
 
 
 class FaceGroupRejectBody(BaseModel):
@@ -12318,7 +12325,9 @@ def create_app(data_root: str) -> FastAPI:
             db.sync_handled(manual.get_promoted_source_ids())
             ver = _fg_versions()
             trashed = _trashed_file_ids()
-            candidates = [c for c in db.list_face_group_candidates() if c[1] not in trashed]
+            candidates = [c for c in db.list_face_group_candidates(
+                min_det=FACE_GROUP_MIN_DET, min_face_px=FACE_GROUP_MIN_FACE_PX)
+                if c[1] not in trashed]
             job['total'] = len(candidates)
             stop = _cancel_check(job)
             ids, mat = _fg_load_matrix(candidates, stop,
@@ -12565,8 +12574,9 @@ def create_app(data_root: str) -> FastAPI:
 
     @app.post('/api/face-groups/{group_id}/approve')
     def api_face_group_approve(group_id: int, body: FaceGroupApproveBody):
-        """Name every listed face of a group `name`, as a semi-automatic confirm
-        (trust 2) through _confirm_auto_face — the same path the bulk confirm uses, so
+        """Name every listed face of a group `name` at trust 1 (identity set, NOT a match
+        reference: only anchored/hand-set faces are references once a person has any; a
+        person with no anchors is still matched from all its faces) through _confirm_auto_face — the same path the bulk confirm uses, so
         the handled mirror, named-face caches and the video credit for captured stills
         all stay consistent. A new name creates the person. The first
         FACE_GROUP_MAX_FACES faces the user was shown leave the group whether approved
@@ -12599,7 +12609,12 @@ def create_app(data_root: str) -> FastAPI:
                 if fid not in members or fid not in open_faces:
                     skipped += 1
                     continue
-                new_id = _confirm_auto_face(fid, name, trust=2)   # bulk approval = semi-automatic
+                new_id = _confirm_auto_face(fid, name, trust=1)   # names the face; never a reference by itself
+                if new_id is not None and body.anchor_face_id == fid:
+                    try:
+                        manual.set_face_anchor(new_id, True)   # same path as the /photo padlock
+                    except ValueError:
+                        pass
                 if new_id is None:
                     skipped += 1
                     continue
