@@ -9640,40 +9640,18 @@ def create_app(data_root: str) -> FastAPI:
 
         passing = _topk_pool_in_space(model, centroid, member_checksum_set | excluded_checksum_set,
                                       apply_filters)
-        pool_n = max(limit * 10, GROUP_SETS_POOL) if group_sets else limit
         if exclude_ids:
             passing = [item for item in passing if item[0][0] not in exclude_ids]
-            page = passing[:pool_n]
+            page = passing[:limit]
         else:
-            page = passing[offset:offset + pool_n]
+            page = passing[offset:offset + limit]
 
         rows = [(fid, path, True, cs) for (fid, path, cs), _score in page]
         scores_map = {fid: round(score, 3) for (fid, _path, _cs), score in page}
         cards = _enrich_rows(rows, scores=scores_map)
         for card in cards:
             card['ref'] = str(card['id'])
-        return _group_location_cards(cards, limit, exclude_refs) if group_sets else cards
-
-    def _group_location_cards(cards, count, exclude_refs):
-        """'Group sets' for the location stream. Location cards are _enrich_rows dicts
-        keyed `id` (not `file_id`); individual ones are returned untouched, set cards
-        get `id` = their representative photo so page code keyed on card.id keeps working."""
-        for c in cards:
-            c['file_id'] = c['id']
-        out = _group_cards_by_set(cards, count + len(cards), exclude_refs)
-        # The place model ranks by an adjusted value, not by the displayed `score`, so
-        # keep the pool's own order: a set card sits where its best-ranked candidate was.
-        pos = {c['file_id']: i for i, c in enumerate(cards)}
-        def rank(c):
-            return min(pos[f] for f in c['candidate_file_ids']) if c.get('kind') == 'set' else pos[c['file_id']]
-        out.sort(key=rank)
-        out = out[:count]
-        for c in out:
-            if c.get('kind') == 'set':
-                c['id'] = c['file_id']
-            else:
-                c.pop('file_id', None)
-        return out
+        return cards
 
     # Legacy bar (see SET_SUGGEST_THRESHOLD; accepted and ignored): the ranking is
     # image-image similarity to photos already placed here, i.e. "this looks
