@@ -333,11 +333,23 @@ def handle_stats(path, data, request_id, link_id, remote_identity, requested_at)
                                      "error": str(e)})
 
 
+# Ops whose SUCCESSFUL replies are not logged: the web app pings constantly, so a
+# 'handled ping ... -> ok' line per call just drowns the log. Failures still log
+# (via _log_handler_error), and the reply itself is unchanged.
+_QUIET_OK_OPS = frozenset({worker_protocol.PATH_PING})
+
+
+def _log_handled_ok(op, detail):
+    """Log a successful '[worker] handled <op> ... -> ok' line unless ``op`` is quiet."""
+    if op in _QUIET_OK_OPS:
+        return
+    print(f"[worker] handled {op} {detail}", flush=True)
+
+
 def handle_ping(path, data, request_id, link_id, remote_identity, requested_at):
     try:
         resp = {"ok": True, "models": models.loaded_model_ids(), "error": None}
-        print(f"[worker] handled {worker_protocol.PATH_PING} () -> ok "
-              f"models={resp['models']}", flush=True)
+        _log_handled_ok(worker_protocol.PATH_PING, f"() -> ok models={resp['models']}")
         return worker_protocol.pack(resp)
     except Exception as e:  # hook-allow: broad — report error to caller/job
         _log_handler_error(f"{worker_protocol.PATH_PING} ()", e)
