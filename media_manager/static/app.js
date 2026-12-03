@@ -4697,7 +4697,9 @@
     span.dataset.categoryId = category.id;
 
     const link = document.createElement('a');
-    link.href = '/search?category=' + encodeURIComponent(category.name);
+    link.href = category.id != null
+      ? '/categories/' + encodeURIComponent(category.id)
+      : '/search?category=' + encodeURIComponent(category.name);
     link.style.color = '#fff';
     link.textContent = category.name;
     span.appendChild(link);

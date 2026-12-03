@@ -268,7 +268,7 @@
         {% if file.categories %}
         {% for c in file.categories %}
         <span class="tag-removable" data-category-id="{{ c.id or '' }}" style="margin-bottom:4px;display:inline-flex;">
-          <a href="/search?category={{ c.name | urlencode }}">{{ c.name }}</a>
+          {% if c.id %}<a href="/categories/{{ c.id }}">{{ c.name }}</a>{% else %}<a href="/search?category={{ c.name | urlencode }}">{{ c.name }}</a>{% endif %}
           {% if c.source == 'auto' %}<span style="opacity:.7;"{% if c.legacy %} title="Matched with the removed CLIP model; rerun 'media category match' to refresh"{% endif %}>(auto{% if c.legacy %}, legacy{% endif %})</span>{% endif %}
           {% if c.source == 'manual' %}<button class="rm category-remove-btn" type="button" title="Remove this category">×</button>{% endif %}
         </span>
