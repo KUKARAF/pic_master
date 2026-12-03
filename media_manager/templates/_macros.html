@@ -15,6 +15,30 @@
    tags.html/search.html's own tiny .tag-train-btn wiring). #}
 {% macro classifier_button(btn) %}<span style="display:inline-flex;align-items:center;gap:4px;">{% if btn.href %}<a href="{{ btn.href }}" class="btn-similar" style="font-size:0.8em;padding:4px 10px;" title="{{ btn.title }}">{{ btn.text }}</a>{% else %}<button type="button" class="tag-train-btn btn-similar" data-kind="{{ btn.kind }}" data-label="{{ btn.label }}" {% if btn.disabled %}disabled{% endif %} title="{{ btn.title }}" style="font-size:0.8em;padding:4px 10px;">{{ btn.text }}</button>{% endif %}{% if btn.cancel_url %}<button type="button" class="tag-cancel-btn btn-similar" data-kind="{{ btn.kind }}" data-label="{{ btn.label }}" title="Stop this training run" style="font-size:0.8em;padding:4px 8px;">✕</button>{% endif %}{% if btn.log_url %}<a href="{{ btn.log_url }}" target="_blank" class="sub" style="font-size:0.75em;">log</a>{% endif %}</span>{% endmacro %}
 
+{# Positive/negative steering-prompt list + add-form for one tag/category/set
+   (kind: 'tag' | 'category' | 'set', entity_key: the tag's label or the
+   category/set's numeric id). Fully generic -- rendered identically on
+   search.html, category_detail.html, set_detail.html; app.js's
+   '.entity-prompts' init wires every instance against
+   /api/prompts/{kind}/{entity_key} (list on load, add, remove). #}
+{% macro entity_prompts(kind, entity_key) %}
+<div class="entity-prompts" data-kind="{{ kind }}" data-entity-key="{{ entity_key }}" style="margin:16px 0;max-width:420px;">
+  <div class="section-title" style="margin-bottom:6px;">Steering prompts</div>
+  <div class="sub" style="margin-bottom:8px;">
+    Text anchors that steer the swipe suggestions above — a positive prompt works even before anything is confirmed here yet.
+  </div>
+  <ul class="entity-prompts-list" style="list-style:none;padding:0;margin:0 0 10px;"></ul>
+  <form class="entity-prompts-form" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+    <input type="text" class="entity-prompts-input" placeholder="e.g. a red car" style="flex:1;min-width:160px;padding:6px 8px;" autocomplete="off">
+    <select class="entity-prompts-polarity" style="padding:6px;">
+      <option value="positive">+ positive</option>
+      <option value="negative">− negative</option>
+    </select>
+    <button type="submit" class="btn-similar">Add</button>
+  </form>
+</div>
+{% endmacro %}
+
 {% macro card_chips(f) %}
 {% if f.tags or f.categories or f.sets or f.people %}
 <div class="card-tags">

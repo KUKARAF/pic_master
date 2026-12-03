@@ -132,6 +132,10 @@
   </div>
 </div>
 {% endif %}
+{# Rendered unconditionally (not gated on {% if files %} above) -- an empty,
+   brand-new set is exactly the case a steering prompt helps most: it can
+   rank suggestions before it has a single member yet. #}
+{{ macros.entity_prompts('set', set.id) }}
 {% endblock %}
 
 {% block scripts %}

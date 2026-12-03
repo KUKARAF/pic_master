@@ -54,6 +54,7 @@
     <button type="button" class="swipe-btn swipe-btn-confirm" id="category-swipe-confirm-btn" title="Belongs in this category (↑)">✓</button>
   </div>
   <div class="swipe-hint">Swipe up to confirm, down to reject, left if not sure (or use ↑ / ↓ / ←)</div>
+  {{ macros.entity_prompts('category', category.id) }}
 </div>
 {% endblock %}
 

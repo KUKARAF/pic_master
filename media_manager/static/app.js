@@ -6195,4 +6195,60 @@
     if (video.dataset.needsTranscode) startTranscode();
   })();
 
+  // Entity steering prompts (tag/category/set pages): positive/negative text
+  // anchors managed via /api/prompts/{kind}/{entity_key}, folded server-side
+  // into that entity's swipe-suggestion Rocchio centroid. One generic widget,
+  // reused wherever macros.entity_prompts(kind, entity_key) is rendered.
+  document.querySelectorAll('.entity-prompts').forEach(function (root) {
+    var kind = root.dataset.kind;
+    var entityKey = root.dataset.entityKey;
+    var base = '/api/prompts/' + encodeURIComponent(kind) + '/' + encodeURIComponent(entityKey);
+    var list = root.querySelector('.entity-prompts-list');
+    var form = root.querySelector('.entity-prompts-form');
+    var input = root.querySelector('.entity-prompts-input');
+    var polaritySelect = root.querySelector('.entity-prompts-polarity');
+
+    function render(prompts) {
+      list.innerHTML = '';
+      prompts.forEach(function (p) {
+        var li = document.createElement('li');
+        li.style.marginBottom = '4px';
+        var sign = p.polarity === 'positive' ? '+' : '−';
+        li.innerHTML = '<span style="font-weight:500;">' + sign + '</span> ' + escapeHtml(p.prompt) +
+          ' <button type="button" class="entity-prompt-remove btn-similar" data-id="' + p.id +
+          '" style="padding:0 6px;margin-left:6px;">✕</button>';
+        list.appendChild(li);
+      });
+      if (!prompts.length) {
+        list.innerHTML = '<li class="sub">No steering prompts yet.</li>';
+      }
+    }
+
+    function load() {
+      fetch(base).then(function (r) { return r.json(); }).then(render);
+    }
+
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var prompt = input.value.trim();
+      if (!prompt) return;
+      fetch(base, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: prompt, polarity: polaritySelect.value }),
+      }).then(function (r) {
+        if (!r.ok) return r.json().then(function (d) { throw new Error(d.detail || 'Failed to add prompt'); });
+        input.value = '';
+        load();
+      }).catch(function (err) { showToast(err.message); });
+    });
+
+    list.addEventListener('click', function (e) {
+      var btn = e.target.closest('.entity-prompt-remove');
+      if (!btn) return;
+      fetch(base + '/' + btn.dataset.id, { method: 'DELETE' }).then(load);
+    });
+
+    load();
+  });
+
 })();

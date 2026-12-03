@@ -1,0 +1,186 @@
+"""Entity steering prompts: persistent positive/negative text anchors on a
+tag/category/set, folded into that entity's Rocchio suggestion centroid (see
+web.py's _prompt_embeddings) exactly like a confirmed/rejected photo. This is
+what lets a brand-new, still-empty tag/category/set rank sensibly from a
+saved prompt alone -- the replacement for the removed one-off /tag-stream
+page: the same cold-start capability, now a persistent per-entity setting.
+
+All fakes: hand-built low-dimensional vectors written straight into the
+siglip embedding table (no model, no GPU), and a fake SigLIP embedder
+monkeypatched onto web._get_siglip_embedder for embed_text() -- same pattern
+as test_siglip_dino_web.py / test_tag_stream.py (now removed).
+"""
+import os
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from media_manager import web
+from media_manager.web import create_app
+
+DIM = 8
+
+
+def _vec(**c):
+    v = np.zeros(DIM, np.float32)
+    for k, x in c.items():
+        v[int(k[1:])] = x
+    return (v / np.linalg.norm(v)).astype(np.float32)
+
+
+class FakeEmb:
+    """embed_text maps known phrases to fixed vectors; anything else -> zero-ish."""
+    VOCAB = {'anchor-positive': _vec(e0=1), 'anchor-negative': _vec(e2=1)}
+
+    def embed_text(self, text):
+        return self.VOCAB.get(text, _vec(e7=1))
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    os.makedirs(tmp_path / '.media')
+    app = create_app(str(tmp_path))
+    db, _errors, manual = app.state.dbs
+    ids = {}
+
+    def add(name, **c):
+        cs = (name * 12)[:40].ljust(40, 'x')
+        fid = db.upsert_file_path(name + '.jpg', cs, size=10)
+        db.insert_siglip_embedding(fid, _vec(**c).tobytes(), 'siglip-test')
+        ids[name] = (fid, cs)
+        return fid
+
+    add('near', e0=1)                  # closest to the 'anchor-positive' prompt vector
+    add('far', e2=1)                   # closest to the 'anchor-negative' prompt vector
+    add('neutral', e5=1)
+    db.conn.commit()
+
+    monkeypatch.setattr(web, '_get_siglip_embedder', lambda: FakeEmb())
+    return app, db, manual, ids, TestClient(app)
+
+
+def test_manual_db_crud(tmp_path):
+    os.makedirs(tmp_path / '.media')
+    app = create_app(str(tmp_path))
+    _db, _errors, manual = app.state.dbs
+
+    assert manual.list_entity_prompts('tag', 'car') == []
+    pid = manual.add_entity_prompt('tag', 'car', ' a red car ', 'positive')
+    rows = manual.list_entity_prompts('tag', 'car')
+    assert len(rows) == 1
+    assert rows[0] == {'id': pid, 'prompt': 'a red car', 'polarity': 'positive',
+                        'created_at': rows[0]['created_at']}
+    assert manual.remove_entity_prompt(pid) is True
+    assert manual.list_entity_prompts('tag', 'car') == []
+    assert manual.remove_entity_prompt(pid) is False  # already gone
+
+
+def test_add_entity_prompt_rejects_bad_polarity(tmp_path):
+    os.makedirs(tmp_path / '.media')
+    app = create_app(str(tmp_path))
+    _db, _errors, manual = app.state.dbs
+    with pytest.raises(ValueError):
+        manual.add_entity_prompt('tag', 'car', 'x', 'sideways')
+
+
+def test_api_crud_roundtrip(env):
+    app, db, manual, ids, client = env
+    r = client.post('/api/prompts/tag/car', json={'prompt': 'a red car', 'polarity': 'positive'})
+    assert r.status_code == 200, r.text
+    created = r.json()
+    assert created['prompt'] == 'a red car' and created['polarity'] == 'positive'
+
+    r = client.get('/api/prompts/tag/car')
+    assert r.status_code == 200 and len(r.json()) == 1
+
+    r = client.delete(f'/api/prompts/tag/car/{created["id"]}')
+    assert r.status_code == 200
+    assert client.get('/api/prompts/tag/car').json() == []
+
+    r = client.delete(f'/api/prompts/tag/car/{created["id"]}')
+    assert r.status_code == 404
+
+    r = client.post('/api/prompts/tag/car', json={'prompt': '  ', 'polarity': 'positive'})
+    assert r.status_code == 400
+
+    r = client.post('/api/prompts/tag/car', json={'prompt': 'x', 'polarity': 'sideways'})
+    assert r.status_code == 400
+
+    r = client.get('/api/prompts/bogus-kind/car')
+    assert r.status_code == 400
+
+
+def test_cold_start_tag_ranks_from_positive_prompt_alone(env):
+    """A tag with ZERO tagged examples still ranks sensibly once it has a
+    saved positive prompt -- the core cold-start capability /tag-stream used
+    to provide ad-hoc, now a persistent per-tag setting instead."""
+    app, db, manual, ids, client = env
+    r = client.post('/api/prompts/tag/car', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+    assert r.status_code == 200, r.text
+
+    r = client.post('/api/tags/car/suggestions/next?count=10', json={'exclude': []})
+    assert r.status_code == 200, r.text
+    cards = r.json()['cards']
+    rev = {v[0]: k for k, v in ids.items()}
+    names = [rev[c['file_id']] for c in cards]
+    assert names[0] == 'near', names
+    assert set(names) == {'near', 'far', 'neutral'}
+
+
+def test_negative_prompt_steers_tag_ranking_away(env):
+    app, db, manual, ids, client = env
+    client.post('/api/prompts/tag/car', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+    client.post('/api/prompts/tag/car', json={'prompt': 'anchor-negative', 'polarity': 'negative'})
+
+    r = client.post('/api/tags/car/suggestions/next?count=10', json={'exclude': []})
+    cards = r.json()['cards']
+    rev = {v[0]: k for k, v in ids.items()}
+    names = [rev[c['file_id']] for c in cards]
+    # 'far' (the negative anchor's own direction) should rank behind 'neutral'
+    # once the negative prompt pulls the centroid away from it.
+    assert names.index('far') > names.index('neutral'), names
+
+
+def test_dino_model_ignores_prompts_no_crash(env):
+    """Prompts are SigLIP-only (no DINO text encoder) -- model='dino' must not
+    error, it just has no stored examples in that space here so returns []."""
+    app, db, manual, ids, client = env
+    client.post('/api/prompts/tag/car', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+    r = client.post('/api/tags/car/suggestions/next?count=10&model=dino', json={'exclude': []})
+    assert r.status_code == 200, r.text
+    assert r.json()['cards'] == []
+
+
+def test_category_suggestions_use_stored_prompts(env):
+    app, db, manual, ids, client = env
+    cat = manual.create_category('Vehicles')
+    client.post(f'/api/prompts/category/{cat}', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+
+    r = client.post(f'/api/categories/{cat}/suggestions/next?count=10', json={'exclude': []})
+    assert r.status_code == 200, r.text
+    cards = r.json()['cards']
+    rev = {v[0]: k for k, v in ids.items()}
+    names = [rev[c['file_id']] for c in cards]
+    assert names[0] == 'near', names
+
+
+def test_set_suggestions_use_stored_prompts_even_when_empty(env):
+    """A brand-new, totally empty set still ranks sensibly once it has a saved
+    positive prompt -- mean_normalized_centroid(member_embeddings) alone would
+    be None for an empty set, so this only works because the prompt branch is
+    taken even when honor_negatives's own condition (excluded_checksum_set) is
+    false."""
+    app, db, manual, ids, client = env
+    sid = manual.create_set('Empty', 'studio')
+    client.post(f'/api/prompts/set/{sid}', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+
+    r = client.post(f'/api/sets/{sid}/similar-files?limit=500', json={'exclude': []})
+    assert r.status_code == 200, r.text
+    rev = {v[0]: k for k, v in ids.items()}
+    names = [rev[c['id']] for c in r.json()['cards'] if c['id'] in rev]
+    assert names and names[0] == 'near', names
+
+
+if __name__ == '__main__':
+    raise SystemExit(pytest.main([__file__, '-q']))

@@ -382,6 +382,11 @@ class ProfileFaceBody(BaseModel):
     ref: str  # 'manual:<face id>' — one of the person's own confirmed faces
 
 
+class EntityPromptBody(BaseModel):
+    prompt: str
+    polarity: str = 'positive'
+
+
 class SwipeExcludeBody(BaseModel):
     """Shared body for every swipe stack's buffer-refill endpoint. Sent as a
     POST body rather than a query-string `exclude` param because the client's
@@ -8139,8 +8144,65 @@ def create_app(data_root: str) -> FastAPI:
                                 round(float(det[2] / w), 4), round(float(det[3] / h), 4)]
         return cards
 
-    def _next_tag_suggestions(label, count, exclude_ids, bias_file_id=None, bias=None, model=TAG_DEFAULT_SPACE,
-                              text_vec=None):
+    # ------------------------------------------------------------------
+    # Entity steering prompts: persistent positive/negative text anchors a
+    # tag/category/set can carry, folded into that entity's Rocchio centroid
+    # alongside its confirmed/rejected photos (see _prompt_embeddings below).
+    # This is what lets a brand-new tag/category/set with zero examples yet
+    # still rank sensibly from the first swipe -- type "a red car" as a
+    # positive prompt instead of needing to have already tagged one by hand.
+    # ------------------------------------------------------------------
+
+    ENTITY_PROMPT_KINDS = ('tag', 'category', 'set')
+
+    def _check_entity_prompt_kind(kind):
+        if kind not in ENTITY_PROMPT_KINDS:
+            raise HTTPException(status_code=400,
+                                detail=f'Unknown kind {kind!r}; expected one of {ENTITY_PROMPT_KINDS}')
+
+    def _prompt_embeddings(kind, entity_key, model):
+        """([positive embedding bytes...], [negative embedding bytes...]) for this
+        entity's stored steering prompts, SigLIP 2 text-embedded. Always ([], [])
+        for model != 'siglip' (DINOv2 has no text encoder) or when nothing is
+        stored. Re-embeds on every call -- cheap, a handful of short strings,
+        not a batch over the library -- rather than caching, same as
+        _text_search's own fresh-embed-per-request approach."""
+        if model != 'siglip':
+            return [], []
+        prompts = manual.list_entity_prompts(kind, entity_key)
+        if not prompts:
+            return [], []
+        embedder = _get_siglip_embedder()
+        pos, neg = [], []
+        for p in prompts:
+            vec = np.ascontiguousarray(embedder.embed_text(p['prompt']), dtype=np.float32).tobytes()
+            (pos if p['polarity'] == 'positive' else neg).append(vec)
+        return pos, neg
+
+    @app.get('/api/prompts/{kind}/{entity_key}')
+    def api_list_entity_prompts(kind: str, entity_key: str):
+        _check_entity_prompt_kind(kind)
+        return manual.list_entity_prompts(kind, entity_key)
+
+    @app.post('/api/prompts/{kind}/{entity_key}')
+    def api_add_entity_prompt(kind: str, entity_key: str, body: EntityPromptBody):
+        _check_entity_prompt_kind(kind)
+        prompt = body.prompt.strip()
+        if not prompt:
+            raise HTTPException(status_code=400, detail='prompt must not be empty')
+        if body.polarity not in ('positive', 'negative'):
+            raise HTTPException(status_code=400, detail="polarity must be 'positive' or 'negative'")
+        prompt_id = manual.add_entity_prompt(kind, entity_key, prompt, body.polarity)
+        return {'id': prompt_id, 'prompt': prompt, 'polarity': body.polarity}
+
+    @app.delete('/api/prompts/{kind}/{entity_key}/{prompt_id}')
+    def api_remove_entity_prompt(kind: str, entity_key: str, prompt_id: int):
+        _check_entity_prompt_kind(kind)
+        if not manual.remove_entity_prompt(prompt_id):
+            raise HTTPException(status_code=404, detail='Prompt not found')
+        return {'ok': True}
+
+    def _next_tag_suggestions(label, count, exclude_ids, bias_file_id=None, bias=None, model=TAG_DEFAULT_SPACE):
         """Rank not-yet-decided files against the Rocchio-adjusted centroid of files
         already positively tagged `label`, pulled AWAY from the mean direction of files
         explicitly rejected for this label (whole-image negative rows), in embedding
@@ -8163,29 +8225,25 @@ def create_app(data_root: str) -> FastAPI:
         a continuous file-to-file similarity signal into the file-to-centroid
         score, since there's no discrete identity dimension to bias tags by.
 
-        text_vec (float32[D], SigLIP 2 model only): a text-embedded query folded
-        in as an extra always-present "positive", exactly how a confirmed photo
-        would be. This is what lets /tag-stream rank a brand-new label with zero
-        confirmed examples yet — without it, centroid is None and nothing is
-        returned for a label nobody has tagged before."""
+        This tag's stored steering prompts (see _prompt_embeddings) are folded
+        in as extra always-present positives/negatives, exactly like a
+        confirmed/rejected photo would be — this is what lets a brand-new label
+        with zero confirmed examples yet still rank sensibly from the first
+        swipe, as long as it has at least one positive prompt saved."""
 
         if model not in TAG_SPACE_MODELS:
             raise HTTPException(status_code=400, detail=f'Unknown model {model!r}')
-        if text_vec is not None and model != 'siglip':
-            raise HTTPException(status_code=400, detail='text_vec is only valid with model=siglip')
         member_checksums = manual.get_files_by_tag(label, limit=1000)
         member_ids = [r['id'] for r in db.get_files_by_checksums(member_checksums)]
         member_embeddings = [e for _fid, e in _tag_space_member_embeddings(model, member_ids)]
-        if text_vec is not None:
-            member_embeddings.append(np.ascontiguousarray(text_vec, dtype=np.float32).tobytes())
         # Whole-image negatives only: a region hard-negative says 'not X in THIS box',
         # which doesn't make the photo a non-example of the tag as a whole.
         rejected_checksums = [cs for cs, pol in manual.get_whole_image_tag_polarities(label).items()
                               if pol == 'negative']
         rejected_ids = [r['id'] for r in db.get_files_by_checksums(rejected_checksums)]
-        rejected_embeddings = _tag_space_member_embeddings(model, rejected_ids)
-        centroid = adjusted_centroid(member_embeddings,
-                                     [e for _fid, e in rejected_embeddings])
+        rejected_embeddings = [e for _fid, e in _tag_space_member_embeddings(model, rejected_ids)]
+        pos_prompts, neg_prompts = _prompt_embeddings('tag', label, model)
+        centroid = adjusted_centroid(member_embeddings + pos_prompts, rejected_embeddings + neg_prompts)
         if centroid is None:
             return []
 
@@ -8211,38 +8269,6 @@ def create_app(data_root: str) -> FastAPI:
         exclude_ids = {int(x) for x in body.exclude if x.isdigit()}
         bias_id = int(bias_file_id) if bias_file_id.strip().isdigit() else None
         cards = _next_tag_suggestions(label, count, exclude_ids, bias_id, bias or None, model=model)
-        return {'cards': cards}
-
-    # ------------------------------------------------------------------
-    # Prompt-anchored tag stream: rank the whole library against a free-text
-    # SigLIP 2 query (no prior tagged examples needed — see _next_tag_suggestions'
-    # text_vec param) and swipe to tag. Confirm/reject write through the exact
-    # same endpoints the label-review stream above uses, so a stream started
-    # from a text prompt and one started from a known label converge onto the
-    # same tag data the moment there are a few confirmed examples.
-    # ------------------------------------------------------------------
-
-    @app.get('/tag-stream', response_class=HTMLResponse)
-    def tag_stream_page(request: Request):
-        return templates.TemplateResponse(request, 'tag_stream.html', {
-            'all_tags': manual.list_all_tags(),
-            'all_categories': _all_categories_for_nav(),
-        })
-
-    @app.post('/api/tag-stream/suggestions/next')
-    def api_tag_stream_next(body: SwipeExcludeBody, label: str, query: str, count: int = 10,
-                             bias_file_id: str = '', bias: str = ''):
-        label = label.strip()
-        query = query.strip()
-        if not label:
-            raise HTTPException(status_code=400, detail='label must not be empty')
-        if not query:
-            raise HTTPException(status_code=400, detail='query must not be empty')
-        exclude_ids = {int(x) for x in body.exclude if x.isdigit()}
-        bias_id = int(bias_file_id) if bias_file_id.strip().isdigit() else None
-        text_vec = _get_siglip_embedder().embed_text(query)
-        cards = _next_tag_suggestions(label, count, exclude_ids, bias_id, bias or None,
-                                      model='siglip', text_vec=text_vec)
         return {'cards': cards}
 
     # ------------------------------------------------------------------
@@ -9143,10 +9169,18 @@ def create_app(data_root: str) -> FastAPI:
         member_checksum_set = set(member_checksums)
         excluded_checksum_set = manual.get_excluded_checksums_for_set(set_id)
 
+        # This set's stored steering prompts (see _prompt_embeddings) are folded in
+        # as extra always-present positives/negatives, same as a confirmed/rejected
+        # member photo -- lets a brand-new, still-empty set rank sensibly from a
+        # saved prompt alone. Applied regardless of honor_negatives: that toggle is
+        # specifically about per-PHOTO rejection feedback, not this persisted config.
+        pos_prompts, neg_prompts = _prompt_embeddings('set', set_id, model)
         if honor_negatives and excluded_checksum_set:
             excluded_ids = [r['id'] for r in db.get_files_by_checksums(list(excluded_checksum_set))]
             excluded_embeddings = _set_member_embeddings(model, excluded_ids)
-            centroid = adjusted_centroid(member_embeddings, excluded_embeddings)
+            centroid = adjusted_centroid(member_embeddings + pos_prompts, excluded_embeddings + neg_prompts)
+        elif pos_prompts or neg_prompts:
+            centroid = adjusted_centroid(member_embeddings + pos_prompts, neg_prompts)
         else:
             centroid = mean_normalized_centroid(member_embeddings)
         if centroid is None:
@@ -10289,10 +10323,15 @@ def create_app(data_root: str) -> FastAPI:
         # the same one the set-similarity feature uses), so visually-similar photos
         # rank lower and the review surfaces fewer like the ones you rejected.
         rejected_for_this = manual.get_excluded_checksums_for_category(category_id)
+        # This category's stored steering prompts (see _prompt_embeddings), folded
+        # in the same way as a confirmed/rejected example photo.
+        pos_prompts, neg_prompts = _prompt_embeddings('category', category_id, model)
         if rejected_for_this:
             rej_ids = [r['id'] for r in db.get_files_by_checksums(list(rejected_for_this))]
             rej_embeddings = _set_member_embeddings(model, rej_ids)
-            centroid = adjusted_centroid(example_embeddings, rej_embeddings)
+            centroid = adjusted_centroid(example_embeddings + pos_prompts, rej_embeddings + neg_prompts)
+        elif pos_prompts or neg_prompts:
+            centroid = adjusted_centroid(example_embeddings + pos_prompts, neg_prompts)
         else:
             centroid = mean_normalized_centroid(example_embeddings)
         if centroid is None:

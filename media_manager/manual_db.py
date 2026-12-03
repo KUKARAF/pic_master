@@ -918,8 +918,57 @@ class ManualDB(ThreadLocalDB):
         ''')
         cur.execute('''CREATE TABLE IF NOT EXISTS schema_flags (
                           name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)''')
+        # Persistent positive/negative text prompts attached to a tag/category/set,
+        # steering that entity's swipe-suggestion Rocchio centroid (see web.py's
+        # _prompt_embeddings) the same way a confirmed/rejected PHOTO already does
+        # -- but anchored on a SigLIP 2 text embedding instead, so a brand-new
+        # entity with zero examples yet can still rank sensibly from the first
+        # swipe. entity_key is the tag's label, or str(category_id)/str(set_id) --
+        # a plain string so one table covers every kind without separate FKs.
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS entity_prompts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                entity_key TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                polarity TEXT NOT NULL DEFAULT 'positive',
+                created_at INTEGER NOT NULL
+            )
+        ''')
+        cur.execute('CREATE INDEX IF NOT EXISTS idx_entity_prompts_kind_key '
+                    'ON entity_prompts (kind, entity_key)')
         self._migrate_face_trust(cur)
         self.conn.commit()
+
+    # ---- Entity steering prompts (tags/categories/sets -> Rocchio centroid) ---
+
+    def list_entity_prompts(self, kind, entity_key):
+        """[{'id','prompt','polarity','created_at'}, ...] for one (kind, entity_key),
+        oldest first. kind: 'tag' | 'category' | 'set'."""
+        cur = self.conn.cursor()
+        cur.execute('''
+            SELECT id, prompt, polarity, created_at FROM entity_prompts
+            WHERE kind = ? AND entity_key = ? ORDER BY created_at, id
+        ''', (kind, str(entity_key)))
+        return [{'id': r[0], 'prompt': r[1], 'polarity': r[2], 'created_at': r[3]}
+                for r in cur.fetchall()]
+
+    def add_entity_prompt(self, kind, entity_key, prompt, polarity='positive'):
+        if polarity not in ('positive', 'negative'):
+            raise ValueError(f"polarity must be 'positive' or 'negative', got {polarity!r}")
+        cur = self.conn.cursor()
+        cur.execute('''
+            INSERT INTO entity_prompts (kind, entity_key, prompt, polarity, created_at)
+            VALUES (?, ?, ?, ?, ?)
+        ''', (kind, str(entity_key), prompt.strip(), polarity, int(time.time())))
+        self.conn.commit()
+        return cur.lastrowid
+
+    def remove_entity_prompt(self, prompt_id):
+        cur = self.conn.cursor()
+        cur.execute('DELETE FROM entity_prompts WHERE id = ?', (prompt_id,))
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def add_face_group_rejection(self, source_face_ids, batch_id):
         """Remember a dismissed face group: its auto-face ids stay 'rejected as a unit'."""
