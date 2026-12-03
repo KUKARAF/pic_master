@@ -3073,12 +3073,19 @@ def create_app(data_root: str) -> FastAPI:
         return JSONResponse(status_code=409 if duplicates else 400, content=body)
 
     # --- Phone-first swipe-down browse feeds (Unloved / Biggest / Random / Favorites) --
-    def _feed_page(request, source, title, start_id=None):
+    def _feed_page(request, source, title, start_id=None, query=''):
         return templates.TemplateResponse(request, 'feed.html', {
-            'source': source, 'feed_title': title, 'start_id': start_id,
+            'source': source, 'feed_title': title, 'start_id': start_id, 'query': query,
             'all_tags': manual.list_all_tags(),
             'all_categories': _all_categories_for_nav(),
         })
+
+    @app.get('/prompt-stream', response_class=HTMLResponse)
+    def prompt_stream_feed_page(request: Request, q: str = ''):
+        """🔮 Prompt stream as a swipe-up/down feed (same view as /random). The phrase
+        rides in ?q=; feed.html pages it through /api/files/prompt-stream/next. Nothing
+        is ever saved, so the feed has no favorite/heart controls."""
+        return _feed_page(request, 'prompt', '🔮 Prompt stream', query=(q or '').strip())
 
     @app.get('/unloved', response_class=HTMLResponse)
     def unloved_page(request: Request):

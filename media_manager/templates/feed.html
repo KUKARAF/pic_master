@@ -7,6 +7,14 @@
 {% block content %}
 <div class="feed-header">
   <h1 class="feed-title">{{ feed_title or '▚ Queue' }}</h1>
+  {% if source == 'prompt' %}
+  <form action="/prompt-stream" method="get" class="feed-filters sub" style="align-items:center;">
+    <input type="search" name="q" value="{{ query or '' }}" placeholder="e.g. a red car on a beach"
+           style="padding:6px 8px;min-width:260px;" spellcheck="false" autocomplete="off"
+           title="Free-text phrase, embedded with SigLIP 2 — ranks the whole library against it">
+    <button type="submit" class="btn-similar" style="text-decoration:none;">▶ Go</button>
+  </form>
+  {% endif %}
   {% if source == 'unloved' %}
   <div class="feed-filters sub">
     <label><input type="checkbox" class="unloved-filter" data-key="no_name" checked> no name</label>
@@ -108,6 +116,8 @@
 (function () {
   var source = {{ source | tojson }};
   var startId = {{ start_id | tojson }};  // /mobile-photo/{id}: start the queue here
+  var query = {{ query | tojson }};       // /prompt-stream: the free-text phrase
+  var VIDEO_RE = /\.(mp4|mov|webm|m4v|avi|mpg|mpeg)$/i;
   var feed = document.getElementById('feed');
   var statusEl = document.getElementById('feed-status');
   if (!feed) return;
@@ -292,12 +302,14 @@
     item.dataset.isVideo = it.is_video ? '1' : '0';
     item.dataset.metaLoaded = '1';
     var cap = item.querySelector('.feed-caption');
+    // /prompt-stream is pure exploration (nothing is saved), so no favorite heart there.
+    var persists = source !== 'prompt';
     cap.innerHTML =
-      '<button type="button" class="feed-heart' + (it.favorite ? ' is-fav' : '') + '" title="Favorite">' +
-        (it.favorite ? '♥ ' + it.favorite : '♡') + '</button>' +
+      (persists ? '<button type="button" class="feed-heart' + (it.favorite ? ' is-fav' : '') + '" title="Favorite">' +
+        (it.favorite ? '♥ ' + it.favorite : '♡') + '</button>' : '') +
       '<span class="feed-name">' + escapeHtml(it.filename) + '</span>' +
       '<a class="feed-open" href="/photo/' + it.file_id + '">Open</a>';
-    cap.querySelector('.feed-heart').addEventListener('click', function () {
+    if (persists) cap.querySelector('.feed-heart').addEventListener('click', function () {
       var h = cap.querySelector('.feed-heart');
       fetch('/api/files/' + it.file_id + '/favorite', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ delta: 1 }),
@@ -556,14 +568,35 @@
   }
 
   // --- source: browse feeds (biggest/random/favorites/unloved), forward paging -----
+  // Prompt stream: the same exclude-based batch endpoint the /files swipe stack used,
+  // ranking the whole library against `query`. Cards are reshaped to feed items here.
+  function promptPage() {
+    return fetch('/api/files/prompt-stream/next?' + new URLSearchParams({ query: query, count: '8' }).toString(), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ exclude: Object.keys(seen).map(Number) }),
+    }).then(function (r) {
+      if (!r.ok) throw new Error('Request failed: ' + r.status);
+      return r.json();
+    }).then(function (d) {
+      var cards = d.cards || [];
+      return {
+        items: cards.map(function (c) {
+          return { file_id: c.file_id, filename: c.filename || '', favorite: 0, faces: [],
+                   is_video: VIDEO_RE.test(c.filename || ''), sets: c.sets || [], categories: c.categories || [] };
+        }),
+        has_more: cards.length >= 8,
+      };
+    });
+  }
+
   function loadMore() {
     if (loading || !hasMore) return;
+    if (source === 'prompt' && !query) { statusEl.textContent = 'Type a phrase above to start.'; hasMore = false; return; }
     loading = true;
     statusEl.textContent = 'Loading…';
     var params = new URLSearchParams(Object.assign({ source: source, offset: offset, limit: 8 },
       source === 'unloved' ? unlovedParams() : {}));
-    fetch('/api/feed?' + params.toString())
-      .then(function (r) { return r.json(); })
+    (source === 'prompt' ? promptPage() : fetch('/api/feed?' + params.toString()).then(function (r) { return r.json(); }))
       .then(function (d) {
         var added = 0;
         (d.items || []).forEach(function (it) {

@@ -40,10 +40,8 @@
 </div>
 
 {# 🔮 Prompt stream — pure exploration: a free-text phrase ranks the whole library
-   (SigLIP 2), and confirm/reject while swiping only re-biases THIS session's
-   remaining ranking. Nothing is ever written to the database — no label, no
-   persistence — so there's no confirm/reject button row here, no stage hint, and
-   the panel collapses back to just the toggle button once closed. #}
+   (SigLIP 2). Start opens the same swipe-up/down feed as Random (/prompt-stream?q=),
+   where the phrase can be changed. Nothing is ever written to the database. #}
 <div id="prompt-stream-panel" class="sub" style="display:none;margin-bottom:18px;">
   <form id="prompt-stream-form" style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
     <input type="search" id="prompt-stream-input" placeholder="e.g. a red car on a beach"
@@ -51,10 +49,6 @@
            title="Free-text phrase, embedded with SigLIP 2 — ranks the whole library against it">
     <button type="submit" class="btn-similar" style="text-decoration:none;" title="Start exploring">▶ Start</button>
   </form>
-  <div class="swipe-page" id="prompt-stream-swipe-page" style="display:none;margin-top:12px;">
-    <div class="swipe-stack-wrap" id="prompt-stream-swipe-stack"></div>
-    <div class="swipe-hint">Swipe up / down to steer this session's ranking, left if not sure (or use ↑ / ↓ / ←) — nothing is ever saved</div>
-  </div>
 </div>
 
 {# Breadcrumb — built inline (no shared breadcrumb component exists). #}
@@ -322,7 +316,6 @@
 
 {% block scripts %}
 {% if fm %}<script src="/static/file-manager.js"></script>{% endif %}
-<script src="/static/swipe-core.js"></script>
 <script>
 document.querySelectorAll('.file-heart-btn').forEach(function (btn) {
   wireHeartButton(btn, '/api/files/' + btn.dataset.fileId + '/favorite');
@@ -469,74 +462,26 @@ function pollFolderVideo() {
     });
 }
 
-// 🔮 Prompt stream — pure exploration, nothing persists. The toggle button just
-// reveals/hides the panel; the stack itself is only constructed once (on the
-// form's first submit), same "don't scan the whole library until asked"
-// discipline every other swipe stream in this app follows.
+// 🔮 Prompt stream — the toggle reveals/hides the phrase panel; Start opens the
+// swipe-up/down feed (/prompt-stream?q=...), the same view Random uses. Nothing persists.
 (function () {
   var toggleBtn = document.getElementById('prompt-stream-toggle-btn');
   var panel = document.getElementById('prompt-stream-panel');
   var form = document.getElementById('prompt-stream-form');
   var input = document.getElementById('prompt-stream-input');
-  var swipePage = document.getElementById('prompt-stream-swipe-page');
-  if (!toggleBtn || !panel || !form || !window.initSwipeStack) return;
-
-  var currentQuery = '';
-  var started = false;
+  if (!toggleBtn || !panel || !form) return;
 
   toggleBtn.addEventListener('click', function () {
     var open = panel.style.display !== 'none';
     panel.style.display = open ? 'none' : 'block';
-    if (!open && !started) input.focus();
+    if (!open) input.focus();
   });
 
   form.addEventListener('submit', function (e) {
     e.preventDefault();
-    // One stack per page load: swipe-core.js registers a page-level keydown
-    // listener per initSwipeStack() call that's never torn down, so relaunching
-    // against a new phrase here (instead of reloading /files) would leave the
-    // OLD stack still reacting to arrow keys alongside the new one. Locking the
-    // phrase in after Start (same one-shot pattern category_detail.html's and
-    // search.html's own "Start reviewing" buttons use) avoids that for free.
-    if (started) return;
     var q = input.value.trim();
     if (!q) return;
-    currentQuery = q;
-    started = true;
-    input.disabled = true;
-    form.querySelector('button[type="submit"]').disabled = true;
-    swipePage.style.display = 'block';
-
-    var config = {
-      stackElId: 'prompt-stream-swipe-stack',
-      initialCards: [],
-      autoStart: true,
-      fetchMoreUrl: function (excludeSet, biasKey, biasAction, need) {
-        var params = new URLSearchParams({ query: currentQuery, count: String(need || 10) });
-        if (biasKey) {
-          params.set('bias_file_id', biasKey);
-          params.set('bias', biasAction);
-        }
-        return '/api/files/prompt-stream/next?' + params.toString();
-      },
-      renderCard: function (card) {
-        return {
-          imageUrl: '/thumb/' + card.file_id,
-          questionHtml: 'Exploring: <strong>' + escapeHtml(currentQuery) + '</strong>',
-          scoreText: 'match score ' + card.score.toFixed(2),
-          metaHtml: swipeCardMeta(card),
-          originalUrl: '/photo/' + card.file_id,
-        };
-      },
-      // Pure exploration: no onConfirm/onReject/onUndo — nothing is ever persisted.
-      // swipe-core.js treats a missing handler as a no-op, but confirm/reject still
-      // feed biasKey/biasAction into the next fetchMoreUrl call, so the ranking
-      // keeps nudging itself toward what you just confirmed (or away from what you
-      // just rejected) for the rest of this session only.
-      emptyStateHtml: '<div class="swipe-empty">No more matches for &quot;' + escapeHtml(currentQuery) + '&quot; right now.</div>',
-    };
-
-    window.initSwipeStack(config);
+    window.location.href = '/prompt-stream?q=' + encodeURIComponent(q);
   });
 })();
 </script>

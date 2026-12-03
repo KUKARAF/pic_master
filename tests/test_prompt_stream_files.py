@@ -164,5 +164,16 @@ def test_files_page_renders_and_has_prompt_stream_button(env):
     assert '🔮 Prompt stream' in r.text
 
 
+def test_prompt_stream_feed_page_renders_with_phrase(env):
+    """Start on /files opens the swipe-up/down feed (same view as /random), carrying
+    the phrase in ?q= and paging through the prompt-stream endpoint."""
+    _app, _db, _manual, _ids, client = env
+    r = client.get('/prompt-stream', params={'q': 'red car'})
+    assert r.status_code == 200, r.text
+    assert 'id="feed"' in r.text
+    assert 'var query = "red car"' in r.text
+    assert '/api/files/prompt-stream/next' in r.text
+
+
 if __name__ == '__main__':
     raise SystemExit(pytest.main([__file__, '-q']))
