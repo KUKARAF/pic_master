@@ -76,6 +76,7 @@ from media_manager.media_manager import MediaManager, _parse_query, scan_folder
 from media_manager.object_encoder import ObjectEncoder
 from media_manager.object_matcher import ObjectMatcher
 from media_manager.remote_tag_trainer import _downscale_jpeg
+from media_manager import cover_photo
 from media_manager.similarity import adjusted_centroid, fuse_zscores, mean_normalized_centroid, top_k_indices
 from media_manager.swipe_support import bias_reorder
 from media_manager import job_queue
@@ -1655,11 +1656,12 @@ def create_app(data_root: str) -> FastAPI:
             set_dicts = []
             for r in sampled:
                 thumb_id = None
-                first_checksums = manual.get_files_by_set(r['id'], limit=1)
-                if first_checksums:
-                    thumb_rows = db.get_files_by_checksums(first_checksums)
+                member_checksums = manual.get_files_by_set(r['id'])
+                if member_checksums:
+                    thumb_rows = db.get_files_by_checksums(member_checksums)
                     if thumb_rows:
-                        thumb_id = thumb_rows[0]['id']
+                        thumb_id = cover_photo.pick_cover(
+                            db, [row['id'] for row in thumb_rows], fallback_id=thumb_rows[0]['id'])
                 set_dicts.append({
                     'id': r['id'], 'name': r['name'], 'studio': r['studio'],
                     'image_count': r['image_count'], 'favorite': True, 'thumb_id': thumb_id,
@@ -2245,10 +2247,11 @@ def create_app(data_root: str) -> FastAPI:
             return []
         cards = []
         for s in random.sample(sets, min(limit, len(sets))):
-            member_cs = manual.get_files_by_set(s['id'], limit=1)
+            member_cs = manual.get_files_by_set(s['id'])
             rows = db.get_files_by_checksums(member_cs) if member_cs else []
+            thumb_id = cover_photo.pick_cover(db, [r['id'] for r in rows], fallback_id=rows[0]['id']) if rows else None
             cards.append({'id': s['id'], 'name': s['name'], 'image_count': s['image_count'],
-                          'favorite': s['favorite'], 'thumb_id': rows[0]['id'] if rows else None})
+                          'favorite': s['favorite'], 'thumb_id': thumb_id})
         return cards
 
     @app.get('/', response_class=HTMLResponse)
@@ -2636,8 +2639,15 @@ def create_app(data_root: str) -> FastAPI:
                     c[_tracked_state(row)] += 1     # inventory can't vouch either way
                 else:
                     c['missing'] += 1
+            # Cover = most DINOv2-central non-hidden file tracked anywhere under this
+            # subfolder (ctracked is already the recursive {path: row} map built above),
+            # capped so one huge folder can't turn a listing into an unbounded scan.
+            # Same "always show something, prefer the central one" convention as
+            # sets/categories; None only for an empty folder (files.html's emoji then).
+            member_ids = [row['file_id'] for row in ctracked.values() if not row['hidden']][:500]
+            cover_id = cover_photo.pick_cover(db, member_ids, fallback_id=member_ids[0]) if member_ids else None
             folders.append({'name': name, 'path': _join(name), 'counts': c,
-                            'total': sum(c.values()),
+                            'total': sum(c.values()), 'cover_id': cover_id,
                             'system': not rel and name in file_inventory.SYSTEM_DIRS})
 
         return {
@@ -8682,12 +8692,16 @@ def create_app(data_root: str) -> FastAPI:
             set_agg = {}
             for cs, sets_here in sets_map.items():
                 for s in sets_here:
-                    agg = set_agg.setdefault(s['id'], {'id': s['id'], 'name': s['name'], 'studio': s['studio'], 'count': 0, 'checksum': cs})
+                    agg = set_agg.setdefault(s['id'], {'id': s['id'], 'name': s['name'], 'studio': s['studio'], 'count': 0, 'checksums': []})
                     agg['count'] += 1
+                    if len(agg['checksums']) < 200:  # cap: this endpoint runs per keystroke
+                        agg['checksums'].append(cs)
             sets_result = sorted(set_agg.values(), key=lambda s: s['count'], reverse=True)[:6]
             for s in sets_result:
-                thumb_rows = db.get_files_by_checksums([s.pop('checksum')])
-                s['thumb_file_id'] = thumb_rows[0]['id'] if thumb_rows else None
+                thumb_rows = db.get_files_by_checksums(s.pop('checksums'))
+                s['thumb_file_id'] = (cover_photo.pick_cover(db, [row['id'] for row in thumb_rows],
+                                                             fallback_id=thumb_rows[0]['id'])
+                                      if thumb_rows else None)
             _attach_set_people([sets_result])
 
             people_agg = {}
@@ -8801,24 +8815,30 @@ def create_app(data_root: str) -> FastAPI:
             r for r in manual.list_sets(favorite_only=favorite, studio=studio_filter)
             if matching_set_ids is None or r['id'] in matching_set_ids
         ]
-        representative_checksum_by_set = {}
-        for r in filtered_rows:
-            checksums_here = set_checksums_map.get(r['id'])
-            if checksums_here:
-                representative_checksum_by_set[r['id']] = next(iter(checksums_here))
-        thumb_rows_by_checksum = {}
-        all_repr_checksums = list(representative_checksum_by_set.values())
-        if all_repr_checksums:
-            thumb_rows_by_checksum = {row['checksum']: row for row in db.get_files_by_checksums(all_repr_checksums)}
+        # All members of every filtered set, resolved to file rows in one batch
+        # (this page is unpaginated -- a per-set get_files_by_checksums round
+        # trip would be 2 queries times every set in the library). The DINOv2
+        # resident matrix cover_photo.pick_cover reads is itself cached on
+        # `db`, so calling it once per set below doesn't re-load anything.
+        all_member_checksums = set()
+        for checksums_here in set_checksums_map.values():
+            all_member_checksums.update(checksums_here)
+        member_rows_by_checksum = {}
+        if all_member_checksums:
+            member_rows_by_checksum = {row['checksum']: row
+                                       for row in db.get_files_by_checksums(list(all_member_checksums))}
 
         sets = []
         for r in filtered_rows:
-            checksum = representative_checksum_by_set.get(r['id'])
-            thumb_row = thumb_rows_by_checksum.get(checksum) if checksum else None
+            checksums_here = set_checksums_map.get(r['id']) or set()
+            member_rows = [member_rows_by_checksum[cs] for cs in checksums_here if cs in member_rows_by_checksum]
+            thumb_id = (cover_photo.pick_cover(db, [row['id'] for row in member_rows],
+                                               fallback_id=member_rows[0]['id'])
+                       if member_rows else None)
             sets.append({
                 'id': r['id'], 'name': r['name'], 'studio': r['studio'],
                 'image_count': r['image_count'], 'favorite': r['favorite'],
-                'thumb_id': thumb_row['id'] if thumb_row else None,
+                'thumb_id': thumb_id,
             })
         _attach_set_people([sets])
         return templates.TemplateResponse(request, 'sets.html', {
@@ -9350,9 +9370,9 @@ def create_app(data_root: str) -> FastAPI:
                 continue
             centroid = centroid / norm
             score = float(centroid.dot(query_emb))
-            # Representative thumbnail = a member photo we already resolved
-            # to a file id above (no extra query).
-            thumb_id = member_ids[0] if member_ids else None
+            # Representative thumbnail: most DINOv2-central member, independent
+            # of which space `model` scored this candidate in.
+            thumb_id = cover_photo.pick_cover(db, member_ids, fallback_id=member_ids[0]) if member_ids else None
             scored.append((set_row, score, thumb_id))
 
         scored.sort(key=lambda item: item[1], reverse=True)
@@ -9818,20 +9838,20 @@ def create_app(data_root: str) -> FastAPI:
              'image_count': r['image_count'], 'favorite': r['favorite']}
             for r in manual.list_sets(favorite_only=favorite)
         ]
-        # Representative thumbnail per set (so the set picker can show one) — one
-        # whole-library checksum map + a single batched row lookup, not per-set.
+        # Representative (DINOv2-central) thumbnail per set — one whole-library
+        # checksum map + a single batched row lookup, not per-set; the DINOv2
+        # resident matrix cover_photo.pick_cover reads is itself cached on `db`.
         set_checksums_map = _set_checksums_by_id()
-        repr_by_id = {}
+        all_checksums = set()
+        for cks in set_checksums_map.values():
+            all_checksums.update(cks)
+        rows_by_checksum = ({row['checksum']: row for row in db.get_files_by_checksums(list(all_checksums))}
+                            if all_checksums else {})
         for s in sets:
-            cks = set_checksums_map.get(s['id'])
-            if cks:
-                repr_by_id[s['id']] = next(iter(cks))
-        thumb_rows = ({row['checksum']: row for row in db.get_files_by_checksums(list(repr_by_id.values()))}
-                      if repr_by_id else {})
-        for s in sets:
-            cs = repr_by_id.get(s['id'])
-            row = thumb_rows.get(cs) if cs else None
-            s['thumb_id'] = row['id'] if row else None
+            member_rows = [rows_by_checksum[cs] for cs in set_checksums_map.get(s['id'], ()) if cs in rows_by_checksum]
+            s['thumb_id'] = (cover_photo.pick_cover(db, [row['id'] for row in member_rows],
+                                                    fallback_id=member_rows[0]['id'])
+                            if member_rows else None)
         if light:
             _attach_set_people_names_only([sets])
         else:
@@ -10059,21 +10079,22 @@ def create_app(data_root: str) -> FastAPI:
         # category + get_files_by_checksums round trip per category (this page is
         # unpaginated — that used to be 2 queries times every category, per view).
         category_checksums_map = manual.get_all_category_checksums()
-        representative_checksum_by_category = {
-            cat_id: next(iter(checksums)) for cat_id, checksums in category_checksums_map.items() if checksums
-        }
-        all_repr_checksums = list(representative_checksum_by_category.values())
-        thumb_rows_by_checksum = {}
-        if all_repr_checksums:
-            thumb_rows_by_checksum = {row['checksum']: row for row in db.get_files_by_checksums(all_repr_checksums)}
+        all_checksums = set()
+        for checksums in category_checksums_map.values():
+            all_checksums.update(checksums)
+        rows_by_checksum = ({row['checksum']: row for row in db.get_files_by_checksums(list(all_checksums))}
+                            if all_checksums else {})
 
         categories = []
         for r in manual.list_categories():
-            checksum = representative_checksum_by_category.get(r['id'])
-            thumb_row = thumb_rows_by_checksum.get(checksum) if checksum else None
+            member_rows = [rows_by_checksum[cs] for cs in category_checksums_map.get(r['id'], ())
+                           if cs in rows_by_checksum]
+            thumb_id = (cover_photo.pick_cover(db, [row['id'] for row in member_rows],
+                                               fallback_id=member_rows[0]['id'])
+                       if member_rows else None)
             categories.append({
                 'id': r['id'], 'name': r['name'], 'temperature': r['temperature'],
-                'image_count': r['image_count'], 'thumb_id': thumb_row['id'] if thumb_row else None,
+                'image_count': r['image_count'], 'thumb_id': thumb_id,
             })
         return templates.TemplateResponse(request, 'categories.html', {
             'categories': categories,

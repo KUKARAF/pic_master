@@ -35,6 +35,17 @@ def adjusted_centroid(positive_embeddings, negative_embeddings, negative_weight=
     return positive_centroid if norm == 0 else adjusted / norm
 
 
+def most_central_index(matrix):
+    """Index into `matrix` (rows assumed already L2-normalized, e.g. DINOv2
+    whole-image embeddings) of the row with the highest mean cosine
+    similarity to the rest of the group. Cosine-to-centroid is a cheap O(N)
+    proxy for the true O(N^2) pairwise-mean cosine -- same approximation
+    location_mask._representative already relies on for picking
+    representative members."""
+    centroid = matrix.mean(axis=0)
+    return int(np.argmax(matrix @ centroid))
+
+
 def top_k_indices(scores, k=None):
     """Indices into `scores` (a 1-D np array) for the top-k values, descending.
     Uses argpartition (O(N)) to avoid a full sort when k < N; both argpartition

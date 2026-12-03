@@ -2461,8 +2461,9 @@ a.stat-tile .sub { text-decoration: none; }
 .fm-toggles label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 
 /* Folder rows: name | stacked state bar + total */
-.fm-folder-row .folder-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fm-folder-row .folder-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
 .fm-folder-row.is-system { opacity: .55; }
+.fm-folder-cover { width: 20px; height: 20px; border-radius: 4px; object-fit: cover; flex: none; vertical-align: middle; }
 .fm-tag {
   font-size: 12px;
   color: var(--text-muted);

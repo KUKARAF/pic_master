@@ -194,7 +194,10 @@
   <a class="folder-row fm-folder-row{{ ' is-system' if sub.system }}" href="/files/{{ sub.path | urlencode }}"
      data-done="{{ '0' if open_n else '1' }}"
      title="{{ sub.name }} — {{ tip | join(', ') if tip else 'empty' }}">
-    <span class="folder-name">📁 {{ sub.name }}{% if sub.system %} <span class="fm-tag">app folder</span>{% endif %}</span>
+    <span class="folder-name">
+      {% if sub.cover_id %}<img src="/thumb/{{ sub.cover_id }}" alt="" loading="lazy" class="fm-folder-cover">{% else %}📁{% endif %}
+      {{ sub.name }}{% if sub.system %} <span class="fm-tag">app folder</span>{% endif %}
+    </span>
     <span class="fm-folder-meta">
       <span class="fm-bar" role="img" aria-label="{{ tip | join(', ') if tip else 'empty' }}">
         {% for key in ['scanned', 'partial', 'tracked', 'untracked', 'broken', 'missing', 'trashed'] %}
