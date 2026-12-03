@@ -994,6 +994,46 @@ class ManualDB(ThreadLocalDB):
         self.conn.commit()
         return cur.rowcount > 0
 
+    def move_entity_prompts(self, kind, old_key, new_key, cur=None):
+        """Re-key every steering prompt of (kind, old_key) onto (kind, new_key). Used when
+        an entity is renamed (tag: keyed by label) or merged into another (set/studio:
+        keyed by id). A prompt whose exact (text, polarity) already sits on new_key is
+        dropped rather than duplicated, so the destination keeps its own copy. Returns
+        the number of rows moved. Pass cur= to run inside the caller's transaction (then
+        nothing is committed here)."""
+        old_key, new_key = str(old_key), str(new_key)
+        if old_key == new_key:
+            return 0  # guard: the dedupe below would otherwise match every row
+        own = cur is None
+        if own:
+            cur = self.conn.cursor()
+        cur.execute('''
+            DELETE FROM entity_prompts
+            WHERE kind = ? AND entity_key = ? AND EXISTS (
+                SELECT 1 FROM entity_prompts d
+                WHERE d.kind = entity_prompts.kind AND d.entity_key = ?
+                  AND d.prompt = entity_prompts.prompt AND d.polarity = entity_prompts.polarity)
+        ''', (kind, old_key, new_key))
+        cur.execute('UPDATE entity_prompts SET entity_key = ? WHERE kind = ? AND entity_key = ?',
+                    (new_key, kind, old_key))
+        moved = cur.rowcount
+        if own:
+            self.conn.commit()
+        return moved
+
+    def delete_entity_prompts(self, kind, key, cur=None):
+        """Delete every steering prompt of (kind, key) -- called when that entity is
+        deleted so no prompt is left orphaned. Returns the number of rows deleted.
+        cur= runs it inside the caller's transaction (no commit here)."""
+        own = cur is None
+        if own:
+            cur = self.conn.cursor()
+        cur.execute('DELETE FROM entity_prompts WHERE kind = ? AND entity_key = ?', (kind, str(key)))
+        deleted = cur.rowcount
+        if own:
+            self.conn.commit()
+        return deleted
+
     def add_face_group_rejection(self, source_face_ids, batch_id):
         """Remember a dismissed face group: its auto-face ids stay 'rejected as a unit'."""
         now = int(time.time())
@@ -1173,6 +1213,8 @@ class ManualDB(ThreadLocalDB):
             cur.execute('DELETE FROM tags WHERE id = ?', (old_id,))
         else:
             cur.execute('UPDATE tags SET label = ? WHERE id = ?', (new_label, old_id))
+        # Steering prompts are keyed by label: follow the tag to its new label (dupes kept on the target).
+        self.move_entity_prompts('tag', old_label, new_label, cur=cur)
         self.conn.commit()
 
     def delete_tag_label(self, label):
@@ -1180,6 +1222,7 @@ class ManualDB(ThreadLocalDB):
         file_tags.tag_id's ON DELETE CASCADE once the definition row is deleted."""
         cur = self.conn.cursor()
         cur.execute('DELETE FROM tags WHERE label = ?', (label,))
+        self.delete_entity_prompts('tag', label, cur=cur)
         self.conn.commit()
 
     def get_tags(self, checksum):
@@ -2185,6 +2228,7 @@ class ManualDB(ThreadLocalDB):
         existing = cur.execute('SELECT id FROM studios WHERE name = ? AND id != ?', (new_name, old_id)).fetchone()
         if existing is not None:
             cur.execute('UPDATE sets SET studio_id = ? WHERE studio_id = ?', (existing[0], old_id))
+            self.move_entity_prompts('studio', old_id, existing[0], cur=cur)
             cur.execute('DELETE FROM studios WHERE id = ?', (old_id,))
         else:
             cur.execute('UPDATE studios SET name = ? WHERE id = ?', (new_name, old_id))
@@ -2292,6 +2336,7 @@ class ManualDB(ThreadLocalDB):
         if source is not None and source['favorite']:
             # Favorites are counters now — sum the merged set's count into dest.
             cur.execute('UPDATE sets SET favorite = favorite + ? WHERE id = ?', (source['favorite'], dest_id))
+        self.move_entity_prompts('set', source_id, dest_id, cur=cur)
         cur.execute('DELETE FROM sets WHERE id = ?', (source_id,))
         self.conn.commit()
         return dest_id
@@ -2301,6 +2346,7 @@ class ManualDB(ThreadLocalDB):
         for it are removed automatically via ON DELETE CASCADE."""
         cur = self.conn.cursor()
         cur.execute('DELETE FROM sets WHERE id = ?', (set_id,))
+        self.delete_entity_prompts('set', set_id, cur=cur)
         self.conn.commit()
 
     def bump_set_favorite(self, set_id, delta):
@@ -2625,6 +2671,7 @@ class ManualDB(ThreadLocalDB):
         self._bump_if_ai_category(category_id)
         cur = self.conn.cursor()
         cur.execute('DELETE FROM categories WHERE id = ?', (category_id,))
+        self.delete_entity_prompts('category', category_id, cur=cur)
         self.conn.commit()
 
     def add_file_category(self, checksum, category_id):
@@ -2795,6 +2842,7 @@ class ManualDB(ThreadLocalDB):
         cur = self.conn.cursor()
         cur.execute('DELETE FROM location_objects WHERE location_id = ?', (location_id,))
         cur.execute('DELETE FROM locations WHERE id = ?', (location_id,))
+        self.delete_entity_prompts('location', location_id, cur=cur)
         self.conn.commit()
 
     def add_file_location(self, checksum, location_id):

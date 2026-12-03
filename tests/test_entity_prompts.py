@@ -437,5 +437,134 @@ def test_studio_detail_page_and_routes(env):
     assert client.get('/studios').status_code == 200
 
 
+# ---- Prompts follow entity rename / merge / delete -------------------------
+
+def _make_tag(manual, label):
+    """Create a tag definition row and commit it (the API runs on its own DB
+    connection, so an uncommitted write here would lock it out)."""
+    manual._find_or_create_tag(label)
+    manual.conn.commit()
+
+
+def _raw_keys(manual, kind):
+    """Every (entity_key, prompt, polarity) row stored for one kind."""
+    cur = manual.conn.cursor()
+    cur.execute('SELECT entity_key, prompt, polarity FROM entity_prompts WHERE kind = ? '
+                'ORDER BY entity_key, prompt, polarity', (kind,))
+    return [tuple(r) for r in cur.fetchall()]
+
+
+def test_tag_rename_rekeys_prompts(env):
+    app, db, manual, ids, client = env
+    _make_tag(manual, 'car')
+    client.post('/api/prompts/tag/car', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+    client.post('/api/prompts/tag/car', json={'prompt': 'anchor-negative', 'polarity': 'negative'})
+
+    r = client.put('/api/tags/car', json={'label': 'automobile'})
+    assert r.status_code == 200, r.text
+    assert client.get('/api/prompts/tag/car').json() == []
+    moved = client.get('/api/prompts/tag/automobile').json()
+    assert sorted((p['prompt'], p['polarity']) for p in moved) == [
+        ('anchor-negative', 'negative'), ('anchor-positive', 'positive')]
+
+
+def test_tag_merge_rename_moves_prompts_and_skips_duplicates(env):
+    app, db, manual, ids, client = env
+    _make_tag(manual, 'car')
+    _make_tag(manual, 'automobile')
+    # 'car' has a positive+negative prompt; 'automobile' already has the same positive one.
+    manual.add_entity_prompt('tag', 'car', 'anchor-positive', 'positive')
+    manual.add_entity_prompt('tag', 'car', 'anchor-negative', 'negative')
+    manual.add_entity_prompt('tag', 'automobile', 'anchor-positive', 'positive')
+    manual.add_entity_prompt('tag', 'automobile', 'a red car', 'positive')
+
+    r = client.put('/api/tags/car', json={'label': 'automobile'})
+    assert r.status_code == 200, r.text
+    assert _raw_keys(manual, 'tag') == [
+        ('automobile', 'a red car', 'positive'),
+        ('automobile', 'anchor-negative', 'negative'),
+        ('automobile', 'anchor-positive', 'positive'),   # one copy, not two
+    ]
+
+
+def test_tag_delete_removes_prompts(env):
+    app, db, manual, ids, client = env
+    _make_tag(manual, 'car')
+    client.post('/api/prompts/tag/car', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+    manual.add_entity_prompt('tag', 'boat', 'a sailboat', 'positive')   # unrelated, must stay
+
+    r = client.delete('/api/tags/car')
+    assert r.status_code == 200, r.text
+    assert _raw_keys(manual, 'tag') == [('boat', 'a sailboat', 'positive')]
+
+
+def test_category_delete_removes_prompts_rename_keeps_them(env):
+    app, db, manual, ids, client = env
+    cid = manual.create_category('Nature')
+    client.post(f'/api/prompts/category/{cid}', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+
+    r = client.put(f'/api/categories/{cid}', json={'name': 'Wildlife'})
+    assert r.status_code == 200, r.text
+    assert len(client.get(f'/api/prompts/category/{cid}').json()) == 1   # keyed by id: untouched
+
+    r = client.delete(f'/api/categories/{cid}')
+    assert r.status_code == 200, r.text
+    assert _raw_keys(manual, 'category') == []
+
+
+def test_studio_merge_rename_moves_prompts_and_skips_duplicates(env):
+    app, db, manual, ids, client = env
+    old = manual.create_studio('Acme')
+    new = manual.create_studio('Acme Films')
+    manual.add_entity_prompt('studio', old, 'anchor-positive', 'positive')
+    manual.add_entity_prompt('studio', old, 'anchor-negative', 'negative')
+    manual.add_entity_prompt('studio', new, 'anchor-positive', 'positive')   # duplicate
+
+    r = client.put('/api/studios/Acme', json={'name': 'Acme Films'})
+    assert r.status_code == 200, r.text
+    assert manual.get_studio(old) is None   # merged: old id is gone
+    assert _raw_keys(manual, 'studio') == [
+        (str(new), 'anchor-negative', 'negative'),
+        (str(new), 'anchor-positive', 'positive'),
+    ]
+
+
+def test_set_merge_moves_prompts_and_delete_removes_them(env):
+    app, db, manual, ids, client = env
+    a = manual.create_set('Set A')
+    b = manual.create_set('Set B')
+    manual.add_entity_prompt('set', a, 'anchor-positive', 'positive')
+    manual.add_entity_prompt('set', a, 'anchor-negative', 'negative')
+    manual.add_entity_prompt('set', b, 'anchor-positive', 'positive')
+
+    manual.merge_sets(source_id=a, dest_id=b)
+    assert _raw_keys(manual, 'set') == [
+        (str(b), 'anchor-negative', 'negative'),
+        (str(b), 'anchor-positive', 'positive'),
+    ]
+
+    r = client.delete(f'/api/sets/{b}')
+    assert r.status_code == 200, r.text
+    assert _raw_keys(manual, 'set') == []
+
+
+def test_location_delete_removes_prompts(env):
+    app, db, manual, ids, client = env
+    lid = manual.create_location('Beach')
+    client.post(f'/api/prompts/location/{lid}', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+    r = client.delete(f'/api/locations/{lid}')
+    assert r.status_code == 200, r.text
+    assert _raw_keys(manual, 'location') == []
+
+
+def test_move_entity_prompts_same_key_is_noop(tmp_path):
+    os.makedirs(tmp_path / '.media')
+    app = create_app(str(tmp_path))
+    _db, _errors, manual = app.state.dbs
+    manual.add_entity_prompt('tag', 'car', 'a red car', 'positive')
+    assert manual.move_entity_prompts('tag', 'car', 'car') == 0
+    assert [p['prompt'] for p in manual.list_entity_prompts('tag', 'car')] == ['a red car']
+
+
 if __name__ == '__main__':
     raise SystemExit(pytest.main([__file__, '-q']))
