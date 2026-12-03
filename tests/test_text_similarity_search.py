@@ -2,7 +2,7 @@
 segment (POST /api/files/{id}/text-similarity-search).
 
 "Ignore photo" checked is pure text search in the SigLIP 2 space, same ranking math
-as /api/search/siglip-text. Unchecked (the default), the query vector blends
+as the /semantic page. Unchecked (the default), the query vector blends
 this photo's own whole-image embedding with the typed text's embedding via the
 standard CLIP-style combined-query trick: L2-normalize both, sum, re-normalize.
 

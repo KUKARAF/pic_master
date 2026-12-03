@@ -580,7 +580,7 @@ class Database(ThreadLocalDB):
         # reverse-geocoding a photo's EXIF GPS to the nearest known city NAME
         # (files.city_id → cities.id). Optional/rebuildable — stays empty until
         # `media geo fetch-cities` populates it (see geonames.py). Created here (empty)
-        # so nearest_city/find_cities never hit "no such table"; lat/lon are indexed
+        # so nearest_city never hits "no such table"; lat/lon are indexed
         # for the bounding-box prefilter nearest_city uses.
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS cities (
@@ -1024,20 +1024,6 @@ class Database(ThreadLocalDB):
         return {'id': r[0], 'name': r[1], 'lat': r[2], 'lon': r[3],
                 'country': r[4], 'admin1': r[5], 'population': r[6]}
 
-    def find_cities(self, prefix, limit=20):
-        """Cities whose name starts with `prefix` (case-insensitive), biggest first —
-        backs the /api/cities search-palette autocomplete."""
-        if not prefix or not prefix.strip():
-            return []
-        cursor = self.conn.cursor()
-        cursor.execute(
-            'SELECT id, name, lat, lon, country, admin1, population FROM cities '
-            'WHERE name LIKE ? ORDER BY population DESC LIMIT ?',
-            (prefix.strip() + '%', limit))
-        return [{'id': r[0], 'name': r[1], 'lat': r[2], 'lon': r[3],
-                 'country': r[4], 'admin1': r[5], 'population': r[6]}
-                for r in cursor.fetchall()]
-
     def set_file_city(self, file_id, city_id):
         """Store this photo's nearest-city match (files.city_id → cities.id)."""
         cursor = self.conn.cursor()
@@ -1069,20 +1055,6 @@ class Database(ThreadLocalDB):
         cursor = self.conn.cursor()
         cursor.execute('SELECT checksum FROM files WHERE city_id = ?', (city_id,))
         return {row[0] for row in cursor.fetchall()}
-
-    def get_used_cities(self):
-        """Only the cities that actually label at least one photo, with photo counts —
-        [{id, name, country, admin1, file_count}], biggest first. Bounded by the
-        library's real diversity (not the whole ~26k table), so it's safe to preload
-        into the search palette's `city` facet (mirrors how locations are listed)."""
-        cursor = self.conn.cursor()
-        cursor.execute('''
-            SELECT c.id, c.name, c.country, c.admin1, COUNT(f.id) AS file_count
-            FROM cities c JOIN files f ON f.city_id = c.id
-            GROUP BY c.id ORDER BY file_count DESC
-        ''')
-        return [{'id': r[0], 'name': r[1], 'country': r[2], 'admin1': r[3], 'file_count': r[4]}
-                for r in cursor.fetchall()]
 
     # --- Service stats (for /stats + imdb sizing) ---------------------------------
 

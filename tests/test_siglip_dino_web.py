@@ -1,6 +1,7 @@
 """Web layer for the SigLIP 2 + DINOv2 pipeline: bulk job (resume, failure isolation),
 speed test math/no-writes, and search ranking -- all with fake embedders (no GPU, no models)."""
 import os
+import re
 import time
 
 import numpy as np
@@ -199,13 +200,13 @@ def test_search_ranking_and_frame_collapse(env):
     hid = db.upsert_file_path('hid.jpg', 'sumhid', size=1, modified_time=1)
     db.set_file_hidden(hid, True)
     _put(db, hid, 'siglip', q)
-    res = c.get('/api/search/siglip-text?q=cat&limit=10').json()['results']
-    got = [r['file_id'] for r in res]
+    # /semantic renders the same _text_search ranking; each card links /similar/<file id>.
+    html = c.get('/semantic?q=cat').text
+    got = list(dict.fromkeys(int(x) for x in re.findall(r'/similar/(\d+)', html)))
     assert got[0] == ids['img1.jpg'] or got[0] == video
     assert set(got[:3]) == {ids['img1.jpg'], video, ids['img2.jpg']}
     assert still not in got and hid not in got
     assert got[-1] == ids['img0.jpg']
-    assert all(set(r) == {'file_id', 'score'} for r in res)
 
 
 def test_image_similarity_endpoints(env):
@@ -223,11 +224,11 @@ def test_image_similarity_endpoints(env):
         assert r['no_embedding'] is True and r['results'] == []
 
 
-def test_dim_mismatch_is_clear_409(env):
+def test_dim_mismatch_is_clear_message(env):
     app, c, db, errors, manual, ids, calls, _ = env
     _put(db, ids['img0.jpg'], 'siglip', _unit(1, 3))
-    r = c.get('/api/search/siglip-text?q=x')
-    assert r.status_code == 409 and 'dim' in r.json()['detail']
+    r = c.get('/semantic?q=x')
+    assert r.status_code == 200 and 'indexed siglip dim' in r.text
 
 
 def test_embed_stats(env):
@@ -302,35 +303,6 @@ def _seed_siglip(db, ids, n=5):
         _put(db, ids[f'img{i}.jpg'], 'dino', _unit(30 + i, 4))
 
 
-def test_text_search_paging_and_cards(env):
-    app, c, db, errors, manual, ids, calls, _ = env
-    _seed_siglip(db, ids)
-    full = c.get('/api/search/siglip-text?q=cat&limit=10').json()
-    assert len(full['results']) == 5 and full['has_more'] is False
-    assert [x['id'] for x in full['cards']] == [r['file_id'] for r in full['results']]
-    assert all('score' in x and 'filename' in x and 'is_video' in x for x in full['cards'])
-    p1 = c.get('/api/search/siglip-text?q=cat&limit=2&offset=0').json()
-    p2 = c.get('/api/search/siglip-text?q=cat&limit=2&offset=2').json()
-    p3 = c.get('/api/search/siglip-text?q=cat&limit=2&offset=4').json()
-    assert p1['has_more'] and p2['has_more'] and not p3['has_more']
-    got = [r['file_id'] for p in (p1, p2, p3) for r in p['results']]
-    assert got == [r['file_id'] for r in full['results']]
-
-
-def test_text_search_errors_and_no_embedding(env, monkeypatch):
-    app, c, db, errors, manual, ids, calls, _ = env
-    r = c.get('/api/search/siglip-text?q=cat').json()  # nothing indexed
-    assert r['no_embedding'] is True and r['results'] == [] and '/bulk' in r['message']
-    assert c.get('/api/search/siglip-text?q=%20').status_code == 400
-
-    class Boom(FakeEmb):
-        def embed_text(self, text):
-            raise RuntimeError('worker needs redeploy')
-    monkeypatch.setattr(web, '_get_siglip_embedder', lambda: Boom('siglip'))
-    r = c.get('/api/search/siglip-text?q=cat')
-    assert r.status_code == 502 and 'worker needs redeploy' in r.json()['detail']
-
-
 def test_semantic_page(env, monkeypatch):
     app, c, db, errors, manual, ids, calls, _ = env
     r = c.get('/semantic')
@@ -348,6 +320,7 @@ def test_semantic_page(env, monkeypatch):
     monkeypatch.setattr(web, '_get_siglip_embedder', lambda: Boom('siglip'))
     r = c.get('/semantic?q=cat')
     assert r.status_code == 200 and 'no GPU here' in r.text
+    assert c.get('/semantic?q=%20').status_code == 200   # blank query: no embed, no error
 
 
 def test_similar_page_model_param(env):

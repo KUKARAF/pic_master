@@ -355,16 +355,6 @@ class StudioAssignBody(BaseModel):
 class CaptureFrameIndexBody(BaseModel):
     frame_index: int
 
-class SearchChip(BaseModel):
-    type: str
-    value: str
-
-class SearchPaletteBody(BaseModel):
-    q: str = ''
-    chips: List[SearchChip] = []
-    sort: str = ''      # '', 'added', 'modified', 'filename', 'age', 'favorites'
-    order: str = 'desc'
-
 class FileMetaBody(BaseModel):
     """Body for POST /api/files/meta — a list of file ids the client wants
     display metadata (name + set names) for. Used by the Space photo-grid
@@ -2044,40 +2034,6 @@ def create_app(data_root: str) -> FastAPI:
             return with_age + without_age
         return _sort_file_rows(rows, sort or 'added', order, target_lat=target_lat, target_lon=target_lon)
 
-    def _palette_media(checksums, sort, order, cap=16):
-        """Top `cap` of `checksums` as enriched cards, ordered by sort/order."""
-        rows = _ordered_rows(checksums, sort, order)[:cap]
-        return _enrich_rows([(r['id'], r['path'], False, r['checksum']) for r in rows])
-
-    def _search_resolve(q, chips, category_map, tag_map, set_map, identity_map):
-        """Core resolver shared by the palette preview and open-as-queue endpoints.
-        Returns (chip_cs, tag_cs, file_cs): the chip AND-intersection (None if no
-        chips), and — when there's free text — the checksums whose tag names match
-        and whose path matches, each narrowed by the chips when present."""
-        chip_cs = _intersect_chips(chips, category_map=category_map, tag_map=tag_map,
-                                   set_map=set_map, identity_map=identity_map)
-        tag_cs = file_cs = None
-        if q:
-            ql = q.lower()
-            tag_cs = set()
-            for label, cksums in tag_map.items():
-                if ql in label.lower():
-                    tag_cs |= cksums
-            file_cs = {row[2] for row in db.search_by_path_substring(q, limit=100_000)}
-            if chip_cs is not None:
-                tag_cs &= chip_cs
-                file_cs &= chip_cs
-        return chip_cs, tag_cs, file_cs
-
-    def _effective_checksums(chip_cs, tag_cs, file_cs):
-        """The set a committed search resolves to: chip intersection when chips are
-        present, else the union of the free-text tag + file matches."""
-        if chip_cs is not None:
-            return chip_cs
-        if tag_cs is not None or file_cs is not None:
-            return (tag_cs or set()) | (file_cs or set())
-        return set()
-
     # ------------------------------------------------------------------
     # Thumbnail / image serving
     # ------------------------------------------------------------------
@@ -3469,8 +3425,7 @@ def create_app(data_root: str) -> FastAPI:
         if f:
             # Multi-facet AND search from the search palette — each entry is
             # "type:value" (built by the palette's chip list); resolved via the same
-            # per-chip checksum resolver the palette itself uses for live counts, so
-            # this and /api/search-palette never drift apart.
+            # per-chip checksum resolver the /sets page shares, so the two never drift apart.
             chips = []
             for part in f:
                 chip_type, _, chip_value = part.partition(':')
@@ -5966,12 +5921,6 @@ def create_app(data_root: str) -> FastAPI:
         return {'results': page, 'cards': _cards_for_results(page), 'offset': offset,
                 'has_more': len(ranked) > offset + limit}
 
-    @app.get('/api/search/siglip-text')
-    def api_search_siglip_text(q: str, limit: int = 50, offset: int = 0):
-        """Text -> image search in the SigLIP 2 space. Same result shape as /api/files/{id}/similar
-        (+ additive 'cards', 'offset', 'has_more'; 'no_embedding'/'message' when nothing is indexed)."""
-        return _text_search('siglip2', q, limit, offset)
-
     # ---- "Prompt stream" — /files toolbar's free-text swipe explorer ----------------
     # Pure exploration: a free-text phrase ranks the whole library via the SigLIP 2
     # space (same embed-and-score path as /semantic), and each swipe just biases the
@@ -6073,7 +6022,7 @@ def create_app(data_root: str) -> FastAPI:
     def api_text_similarity_search(file_id: int, body: TextSimilaritySearchBody, limit: int = 50):
         """Find-split 🔍 segment: hybrid text + image-similarity search. `ignore_photo`
         (checked by default in the UI) does plain text -> image search, same ranking math
-        as /api/search/siglip-text. Unchecked, the query vector blends this photo's own
+        as the /semantic page. Unchecked, the query vector blends this photo's own
         SigLIP 2 embedding with the typed text's embedding (normalize(normalize(photo) +
         normalize(text)) -- the standard CLIP-style combined-query trick) so results lean
         toward both "looks like this photo" and the typed phrase. Either way the whole
@@ -7657,16 +7606,6 @@ def create_app(data_root: str) -> FastAPI:
             'pending': len(db.get_geotagged_files_without_city()),
         }
 
-    @app.get('/api/cities')
-    def api_cities(q: str = ''):
-        """Backs the search palette's `city` facet. With no `q`: the cities that
-        actually label photos (bounded, with counts) — what the palette preloads. With
-        `q`: a name-prefix autocomplete over the whole table. Returns a bare list either
-        way (the palette maps over it like the other facet endpoints)."""
-        if q.strip():
-            return db.find_cities(q, limit=20)
-        return db.get_used_cities()
-
     @app.post('/api/fetch-cities/start')
     def api_fetch_cities_start():
         """Download the offline GeoNames city database (cities15000, CC-BY 4.0) into
@@ -9133,97 +9072,6 @@ def create_app(data_root: str) -> FastAPI:
         base_vocab = load_vocab_from_file(vocab_path)
         vocab = merge_vocab(base_vocab, manual.get_all_positive_labels())
         return {'vocab': vocab}
-
-    @app.post('/api/search-palette')
-    def api_search_palette(body: SearchPaletteBody):
-        """Resolves the current chip combination (+ an optional free-text filename
-        fallback) to a result grid. Suggestion *ranking* — matching what you're
-        typing against known tags/categories/faces/sets — no longer happens here
-        at all: the frontend preloads /api/tags, /api/categories, /api/identities,
-        /api/sets once and fuzzy-matches them client-side (same fuzzyScore used by
-        the entity picker), so that part is instant and needs no round trip. This
-        endpoint only has to do real checksum-set work, which is inherently a
-        server-side/DB job — but only once per call now, not once per candidate."""
-        q = body.q.strip()
-        chips = [{'type': c.type, 'value': c.value} for c in body.chips]
-        sort, order = body.sort, body.order
-        # Computed once per request — see each _*_checksums_by_* helper's
-        # docstring for why resolving per-chip from scratch (fine for the rare
-        # /search f= page load) doesn't scale to a call made on every keystroke.
-        category_map = _category_checksums_by_name()
-        tag_map = _tag_checksums_by_label()
-        set_map = _set_checksums_by_id()
-        identity_map = _identity_checksums_by_name(set_map)
-
-        chip_cs, tag_cs, file_cs = _search_resolve(q, chips, category_map, tag_map, set_map, identity_map)
-        effective = _effective_checksums(chip_cs, tag_cs, file_cs)
-
-        # Applied-filter photos (only when chips are active — free text results go
-        # in the tag/file sections instead). Free text yields its own two sections.
-        media = _palette_media(chip_cs, sort, order) if chip_cs else []
-        tag_matches = _palette_media(tag_cs, sort, order) if tag_cs else []
-        file_matches = _palette_media(file_cs, sort, order) if file_cs else []
-
-        # Which sets/people are represented in the effective result set — shown as
-        # their own tiles so a result reads as "these sets / these people / these
-        # photos", not one undifferentiated grid.
-        sets_result = []
-        people_result = []
-        if effective:
-            sets_map = {}
-            identities_map = {}
-            for chunk in _chunked(effective):
-                sets_map.update(manual.get_sets_for_checksums(chunk))
-                identities_map.update(manual.get_identities_for_checksums(chunk))
-
-            set_agg = {}
-            for cs, sets_here in sets_map.items():
-                for s in sets_here:
-                    agg = set_agg.setdefault(s['id'], {'id': s['id'], 'name': s['name'], 'studio': s['studio'], 'count': 0, 'checksums': []})
-                    agg['count'] += 1
-                    if len(agg['checksums']) < 200:  # cap: this endpoint runs per keystroke
-                        agg['checksums'].append(cs)
-            sets_result = sorted(set_agg.values(), key=lambda s: s['count'], reverse=True)[:6]
-            collage_checksums = cover_photo.cover_override_checksums(manual)
-            for s in sets_result:
-                thumb_rows = db.get_files_by_checksums(s.pop('checksums'))
-                s['thumb_file_id'] = (cover_photo.pick_cover(
-                                          db, [row['id'] for row in thumb_rows],
-                                          member_checksums=[row['checksum'] for row in thumb_rows],
-                                          override_checksums=collage_checksums,
-                                          fallback_id=thumb_rows[0]['id'])
-                                      if thumb_rows else None)
-            _attach_set_people([sets_result])
-
-            people_agg = {}
-            for cs, names in identities_map.items():
-                for name in names:
-                    people_agg[name] = people_agg.get(name, 0) + 1
-            face_ids = manual.get_representative_face_ids()
-            people_result = sorted(
-                [{'name': n, 'count': c, 'face_id': face_ids.get(n)} for n, c in people_agg.items()],
-                key=lambda p: p['count'], reverse=True
-            )[:6]
-
-        return {'media': media, 'tag_matches': tag_matches, 'file_matches': file_matches,
-                'sets': sets_result, 'people': people_result, 'total_count': len(effective)}
-
-    @app.post('/api/search-ids')
-    def api_search_ids(body: SearchPaletteBody):
-        """Full ordered list of file ids for the current search (chips + free text),
-        for the 'open results as a queue' action — the frontend writes these into the
-        photo viewer's watch queue and opens the first. Same resolver/sort as the
-        palette preview, just uncapped and ids-only."""
-        q = body.q.strip()
-        chips = [{'type': c.type, 'value': c.value} for c in body.chips]
-        category_map = _category_checksums_by_name()
-        tag_map = _tag_checksums_by_label()
-        set_map = _set_checksums_by_id()
-        identity_map = _identity_checksums_by_name(set_map)
-        chip_cs, tag_cs, file_cs = _search_resolve(q, chips, category_map, tag_map, set_map, identity_map)
-        effective = _effective_checksums(chip_cs, tag_cs, file_cs)
-        rows = _ordered_rows(effective, body.sort, body.order)
-        return {'ids': [r['id'] for r in rows]}
 
     @app.post('/api/files/meta')
     def api_files_meta(body: FileMetaBody):
