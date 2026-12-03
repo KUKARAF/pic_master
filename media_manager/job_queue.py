@@ -22,6 +22,7 @@ import re
 import subprocess
 import threading
 import time
+import traceback
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
@@ -356,8 +357,8 @@ class ResourceSampler:
             while not self._stop.is_set():
                 try:
                     self.sample()
-                except Exception:
-                    pass
+                except Exception:  # hook-allow: broad -- one bad sample must not kill the sampler thread
+                    traceback.print_exc()
                 self._stop.wait(self.interval_s)
 
         self._thread = threading.Thread(target=_loop, name='resource-sampler', daemon=True)
@@ -854,8 +855,8 @@ class JobQueue:
             while not self._stop.is_set():
                 try:
                     self.tick()
-                except Exception:
-                    pass
+                except Exception:  # hook-allow: broad -- one bad tick must not kill the scheduler thread
+                    traceback.print_exc()
                 self._wake.wait(self.tick_interval_s)
                 self._wake.clear()
 

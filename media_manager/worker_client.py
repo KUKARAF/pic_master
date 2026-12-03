@@ -1207,7 +1207,13 @@ class _RemoteSharedEmbedder:
 
     def embed_images(self, paths):
         paths = list(paths)
-        res = self._run(paths)
+        try:
+            res = self._run(paths)
+        except (WorkerError, WorkerUnavailable) as exc:
+            # Matches the local embedder's contract (embedders.py's _to_device):
+            # RuntimeError for a device/transport-level failure, vs. the per-item
+            # (path, message) entries in `failed` below for an isolated one.
+            raise RuntimeError(str(exc)) from exc
         vecs = getattr(res, self._which)
         ok = [v for v in vecs if v is not None]
         failed = [(p, e) for p, e, v in zip(paths, res.errors, vecs) if v is None]
@@ -1218,11 +1224,17 @@ class _RemoteSharedEmbedder:
         images = list(images)
         if not images:
             return np.empty((0,), dtype=np.float32)
-        res = self._run(images)
+        try:
+            res = self._run(images)
+        except (WorkerError, WorkerUnavailable) as exc:
+            raise RuntimeError(str(exc)) from exc
         bad = [(i, e) for i, (e, v) in enumerate(zip(res.errors, getattr(res, self._which)))
                if v is None]
         if bad:
-            raise WorkerError(f"embed_pil_images failed for {bad[:3]}")
+            # ValueError, not WorkerError: matches the local embedder's
+            # embed_pil_images exactly (embedders.py:247) -- this is a per-item
+            # embedding failure, not a transport one.
+            raise ValueError(f"embed_pil_images failed for {bad[:3]}")
         return np.stack(getattr(res, self._which)).astype(np.float32)
 
     def model_id(self) -> str:
