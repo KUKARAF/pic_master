@@ -74,7 +74,6 @@ from media_manager.ignore import IgnoreRules
 from media_manager.manual_db import AUTO_MATCH_THRESHOLD, FACE_SAME_BOX_IOU, ManualDB, _bbox_iou, include_ai_enabled
 from media_manager.media_manager import MediaManager, _parse_query, scan_folder
 from media_manager.object_encoder import ObjectEncoder
-from media_manager.object_matcher import ObjectMatcher
 from media_manager.remote_tag_trainer import _downscale_jpeg
 from media_manager import cover_photo
 from media_manager.similarity import adjusted_centroid, fuse_zscores, mean_normalized_centroid, top_k_indices
@@ -341,25 +340,6 @@ class LocationBody(BaseModel):
 
 class LocationAssignBody(BaseModel):
     location_id: int
-
-class ObjectMarkBody(BaseModel):
-    name: str = ''
-    file_id: int
-    bbox: List[float]
-    image_width: Optional[int] = None
-    image_height: Optional[int] = None
-    polarity: str = 'positive'  # 'negative' marks a "looks similar but NOT this" exemplar
-
-class ObjectRenameBody(BaseModel):
-    name: str
-
-class ObjectSearchBody(BaseModel):
-    names: List[str] = []
-    exclude: List = []  # swipe-stack sends seen file ids/refs (ints or strings) — accept both
-
-class ObjectRejectBody(BaseModel):
-    file_id: int
-    object_boxes: List[dict] = []  # [{name, bbox:[x1,y1,x2,y2], image_width, image_height}]
 
 class AdoptSetBody(BaseModel):
     """Body for POST /api/locations/{id}/adopt-set — the location swipe stack's
@@ -1069,25 +1049,15 @@ def _ml_device_label():
 
 
 _object_encoder = None
-_object_matcher = None
 
 
 def _get_object_encoder(data_root):
-    """Local DINOv2 region/crop encoder for object-exemplar search (object_encoder.py).
+    """Local DINOv2 region/crop encoder for the object-region index (object_encoder.py).
     B70-local (runs where the GPU is), not offloaded. Lazy singleton."""
     global _object_encoder
     if _object_encoder is None:
         _object_encoder = ObjectEncoder(data_root=data_root)
     return _object_encoder
-
-
-def _get_object_matcher():
-    """Local local-feature geometric verifier for same-object confirmation
-    (object_matcher.py). B70-local. Lazy singleton."""
-    global _object_matcher
-    if _object_matcher is None:
-        _object_matcher = ObjectMatcher()
-    return _object_matcher
 
 
 def _make_body_crop(src_path: str, bbox_json: str, dst_path: str, height: int = 260) -> bool:
@@ -8533,7 +8503,7 @@ def create_app(data_root: str) -> FastAPI:
     # positive prompt instead of needing to have already tagged one by hand.
     # ------------------------------------------------------------------
 
-    ENTITY_PROMPT_KINDS = ('tag', 'category', 'set')
+    ENTITY_PROMPT_KINDS = ('tag', 'category', 'set', 'location')
 
     def _check_entity_prompt_kind(kind):
         if kind not in ENTITY_PROMPT_KINDS:
@@ -9656,16 +9626,22 @@ def create_app(data_root: str) -> FastAPI:
     LOCATION_SUGGEST_MODELS = SET_SUGGEST_MODELS + ('combined', 'place')
     LOCATION_FUSION_WEIGHTS = {'dino': 0.6, 'siglip': 0.4}
 
-    def _fused_space_scores(positive_ids, negative_ids=None):
+    def _fused_space_scores(positive_ids, negative_ids=None, prompts=None):
         """(file_ids, checksums, rank, display, coverage) of every file against the
         DINOv2 + SigLIP 2 centroids of `positive_ids` (Rocchio-pulled from `negative_ids`
         when given), fused by fuse_zscores. coverage = {space: members embedded}; a space
-        where no positive is embedded is dropped. rank is empty when neither can score."""
+        where no positive is embedded is dropped. rank is empty when neither can score.
+        `prompts` = (positive, negative) SigLIP text-embedding bytes (see _prompt_embeddings):
+        folded into the siglip space's centroid only -- DINOv2 has no text encoder -- so a
+        space with no embedded members but a positive prompt is still scored."""
         parts, coverage = [], {}
         for space, weight in LOCATION_FUSION_WEIGHTS.items():
             pos = _set_member_embeddings(space, positive_ids)
             coverage[space] = len(pos)
             neg = _set_member_embeddings(space, negative_ids) if negative_ids else []
+            if space == 'siglip' and prompts:
+                pos = pos + list(prompts[0])
+                neg = neg + list(prompts[1])
             centroid = adjusted_centroid(pos, neg) if neg else mean_normalized_centroid(pos)
             if centroid is None:
                 continue
@@ -9706,7 +9682,8 @@ def create_app(data_root: str) -> FastAPI:
 
     def _find_similar_files_for_location(location_id, threshold, limit=12, offset=0, exclude_ids=None,
                                           avoid_existing=True, honor_negatives=True, background=True,
-                                          model='place', info=None, mask=True, mask_wait=None):
+                                          model='place', info=None, mask=True, mask_wait=None,
+                                          temp_pos=None, temp_neg=None):
         """Images not yet at this location whose embedding is close to the
         centroid of the ones that are — "photos probably taken at this place".
         Deliberately the same centroid math as _find_similar_files_for_set (see
@@ -9749,11 +9726,20 @@ def create_app(data_root: str) -> FastAPI:
         if info is not None:
             info['mode'] = 'whole'
 
+        # This location's stored steering prompts (see _prompt_embeddings), folded into
+        # the SigLIP centroid like a confirmed/rejected photo ([], [] for dino).
+        # combined/place fuse SigLIP in, so their siglip leg gets the prompts too.
+        pos_prompts, neg_prompts = _prompt_embeddings(
+            'location', str(location_id), 'siglip' if model in ('siglip', 'combined', 'place') else model,
+            temp_pos, temp_neg)
+
         if model in ('combined', 'place'):
             placed_anywhere = manual.get_checksums_with_any_location() if avoid_existing else set()
             excluded_ids = ([r['id'] for r in db.get_files_by_checksums(list(excluded_checksum_set))]
                             if honor_negatives and excluded_checksum_set else None)
-            fids, cks, rank, display, cov = _fused_space_scores(member_ids, excluded_ids)
+            fids, cks, rank, display, cov = _fused_space_scores(
+                member_ids, excluded_ids,
+                prompts=(pos_prompts, neg_prompts) if (pos_prompts or neg_prompts) else None)
             place_why = {}
             if model == 'place' and rank.shape[0]:
                 rank, place_why, place_info = location_place.apply_place_correction(
@@ -9798,7 +9784,9 @@ def create_app(data_root: str) -> FastAPI:
         if honor_negatives and excluded_checksum_set:
             excluded_ids = [r['id'] for r in db.get_files_by_checksums(list(excluded_checksum_set))]
             excluded_embeddings = _set_member_embeddings(model, excluded_ids)
-            centroid = adjusted_centroid(member_embeddings, excluded_embeddings)
+            centroid = adjusted_centroid(member_embeddings + pos_prompts, excluded_embeddings + neg_prompts)
+        elif pos_prompts or neg_prompts:
+            centroid = adjusted_centroid(member_embeddings + pos_prompts, neg_prompts)
         else:
             centroid = mean_normalized_centroid(member_embeddings)
         # A location with nothing placed at it yet has nothing to compare against
@@ -10931,7 +10919,8 @@ def create_app(data_root: str) -> FastAPI:
                                         limit: int = 12, offset: int = 0, avoid_existing: bool = True,
                                         honor_negatives: bool = True, background: bool = True,
                                         model: str = 'place', mask: bool = True,
-                                        mask_wait: Optional[float] = None):
+                                        mask_wait: Optional[float] = None,
+                                        temp_pos: str = '', temp_neg: str = ''):
         if manual.get_location(location_id) is None:
             raise HTTPException(status_code=404, detail='Location not found')
         _check_suggest_model(model, LOCATION_SUGGEST_MODELS)
@@ -10943,7 +10932,8 @@ def create_app(data_root: str) -> FastAPI:
                                                     exclude_ids=exclude_ids, avoid_existing=avoid_existing,
                                                     honor_negatives=honor_negatives, background=background,
                                                     model=model, info=info, mask=mask,
-                                                    mask_wait=None if mask_wait is None else max(0.0, min(60.0, mask_wait)))
+                                                    mask_wait=None if mask_wait is None else max(0.0, min(60.0, mask_wait)),
+                                                    temp_pos=temp_pos, temp_neg=temp_neg)
         # Dual key for the same reason api_similar_files_for_set has one: 'cards'
         # is what swipe-core.js's fetchMoreUrl contract reads. `mode` says whether the
         # background-tile ranking ran or it fell back to whole images.
@@ -11006,226 +10996,6 @@ def create_app(data_root: str) -> FastAPI:
         manual.remove_location_exclusion(row['checksum'], location_id)
         return {'ok': True}
 
-    # ---- Object-exemplar search: mark named object boxes per location, then find and
-    # ---- localize those same objects across the library (instance-level, with negatives).
-    def _object_row_to_card(obj):
-        """A location_objects dict -> a UI-friendly object dict (adds file_id)."""
-        frow = db.get_file_by_checksum(obj['checksum'])
-        return {
-            'id': obj['id'], 'name': obj['name'], 'checksum': obj['checksum'],
-            'file_id': (frow['id'] if frow is not None else None),
-            'bbox': [obj['x1'], obj['y1'], obj['x2'], obj['y2']],
-            'image_width': obj['image_width'], 'image_height': obj['image_height'],
-            'polarity': obj['polarity'],
-        }
-
-    @app.get('/api/locations/{location_id}/objects')
-    def api_list_location_objects(location_id: int):
-        if manual.get_location(location_id) is None:
-            raise HTTPException(status_code=404, detail='Location not found')
-        objs = [_object_row_to_card(o) for o in manual.get_location_objects(location_id)]
-        return {'objects': objs, 'names': manual.get_location_object_names(location_id)}
-
-    @app.post('/api/locations/{location_id}/objects')
-    def api_add_location_object(location_id: int, body: ObjectMarkBody):
-        if manual.get_location(location_id) is None:
-            raise HTTPException(status_code=404, detail='Location not found')
-        row = _file_or_404(body.file_id)
-        if len(body.bbox) != 4:
-            raise HTTPException(status_code=400, detail='bbox must be [x1,y1,x2,y2]')
-        name = body.name.strip()
-        x1, y1, x2, y2 = body.bbox
-        if (body.polarity or 'positive').strip().lower() == 'negative':
-            oid = manual.add_location_negative(location_id, row['checksum'], x1, y1, x2, y2,
-                                               body.image_width, body.image_height, object_name=name)
-            return {'id': oid, 'name': name, 'polarity': 'negative'}
-        if not name:
-            raise HTTPException(status_code=400, detail='name required')
-        oid = manual.add_location_object(location_id, name, row['checksum'], x1, y1, x2, y2,
-                                         body.image_width, body.image_height, polarity='positive')
-        return {'id': oid, 'name': name, 'polarity': 'positive'}
-
-    @app.patch('/api/locations/{location_id}/objects/{obj_id}')
-    def api_rename_location_object(location_id: int, obj_id: int, body: ObjectRenameBody):
-        manual.rename_location_object(obj_id, body.name.strip())
-        return {'ok': True}
-
-    @app.delete('/api/locations/{location_id}/objects/{obj_id}')
-    def api_delete_location_object(location_id: int, obj_id: int):
-        manual.delete_location_object(obj_id)
-        return {'ok': True}
-
-    def _embed_object_crops(objs):
-        """Crop each location_objects row to its box on its photo and DINOv2-embed it.
-        Returns {name: [vec, ...]} (positives grouped by name) — skips rows whose file or
-        crop can't be loaded."""
-        enc = _get_object_encoder(data_root)
-        crops, keys = [], []
-        pil_cache = {}
-        for o in objs:
-            frow = db.get_file_by_checksum(o['checksum'])
-            if frow is None:
-                continue
-            ap = _live_abs_path(frow['id'], frow['path'])
-            if ap is None:
-                continue
-            try:
-                if o['checksum'] not in pil_cache:
-                    pil_cache[o['checksum']] = Image.open(ap).convert('RGB')
-                im = pil_cache[o['checksum']]
-                box = (int(o['x1']), int(o['y1']), int(o['x2']), int(o['y2']))
-                if box[2] <= box[0] or box[3] <= box[1]:
-                    continue
-                crops.append(im.crop(box))
-                keys.append(o['name'])
-            except Exception:  # hook-allow: broad — skip unreadable crop
-                continue
-        if not crops:
-            return {}
-        vecs = enc.embed_crops(crops)
-        out = {}
-        for name, v in zip(keys, vecs):
-            if v is not None:
-                out.setdefault(name, []).append(np.asarray(v, dtype=np.float32))
-        return out
-
-    def _object_search(location_id, names, exclude_ids, limit):
-        """The cascade: embed the selected marked objects (positives) + the location's
-        negatives, scan the DINOv2 region index, and rank/ localize candidates. Returns
-        (cards, needs_object_index)."""
-        if db.count_object_indexed_files() == 0:
-            return [], True
-        all_pos = manual.get_location_objects(location_id, polarity='positive')
-        if names:
-            sel = set(names)
-            all_pos = [o for o in all_pos if o['name'] in sel]
-        if not all_pos:
-            return [], True   # nothing marked/selected to search for
-        pos_by_name = _embed_object_crops(all_pos)
-        if not pos_by_name:
-            return [], True
-        # negatives: this location's rejected regions for the selected names (or general)
-        negs = manual.get_location_objects(location_id, polarity='negative')
-        if names:
-            sel = set(names)
-            negs = [o for o in negs if (o['name'] in sel or not o['name'])]
-        neg_vecs = []
-        for vs in _embed_object_crops(negs).values():
-            neg_vecs.extend(vs)
-        neg_mat = np.stack(neg_vecs) if neg_vecs else None  # [Nneg, D]
-        name_mats = {n: np.stack(vs) for n, vs in pos_by_name.items()}  # name -> [Np, D]
-
-        LAMBDA = float(os.environ.get('MEDIA_OBJECT_NEG_WEIGHT', '0.5') or 0.5)
-        NAME_THRESHOLD = float(os.environ.get('MEDIA_OBJECT_THRESHOLD', '0.35') or 0.35)
-        member_cs = manual.get_checksums_for_location(location_id)
-        excluded_cs = manual.get_excluded_checksums_for_location(location_id)
-        exclude_ids = exclude_ids or set()
-
-        # stream the region index, keeping per (file, name) the best adjusted score + box
-        best = {}  # fid -> {name: (score, box)}
-        for file_ids, boxes, matrix in db.iter_object_regions():
-            if matrix.size == 0:
-                continue
-            neg_pen = (matrix @ neg_mat.T).max(axis=1) if neg_mat is not None else None  # [k]
-            for name, Pn in name_mats.items():
-                sims = (matrix @ Pn.T).max(axis=1)  # [k] best positive sim per region
-                adj = sims - LAMBDA * neg_pen if neg_pen is not None else sims
-                for i in range(len(file_ids)):
-                    s = float(adj[i])
-                    fid = int(file_ids[i])
-                    cur = best.setdefault(fid, {})
-                    if name not in cur or s > cur[name][0]:
-                        cur[name] = (s, boxes[i])
-
-        scored = []
-        for fid, per_name in best.items():
-            matched = [(n, s, box) for n, (s, box) in per_name.items() if s >= NAME_THRESHOLD]
-            if matched:
-                scored.append((fid, sum(s for _n, s, _b in matched), matched))
-        scored.sort(key=lambda t: -t[1])
-
-        # resolve + filter (drop members, location-excluded, already-seen). We also
-        # need each image's ORIGINAL pixel dims so the client can position the boxes
-        # (region boxes are stored in original px): prefer the files table, else read
-        # the header cheaply with PIL.
-        def _orig_dims(fr):
-            keys = fr.keys() if hasattr(fr, 'keys') else []
-            w = fr['width'] if 'width' in keys else None
-            h = fr['height'] if 'height' in keys else None
-            if w and h:
-                return int(w), int(h)
-            ap = _live_abs_path(fr['id'], fr['path'])
-            if ap:
-                try:
-                    with Image.open(ap) as im:
-                        return int(im.width), int(im.height)
-                except Exception:  # hook-allow: broad — header read is best-effort
-                    pass
-            return None, None
-
-        page = []
-        for fid, overall, matched in scored:
-            frow = db.get_files_by_ids([fid])
-            if not frow:
-                continue
-            fr = frow[0]
-            if fr['checksum'] in member_cs or fr['checksum'] in excluded_cs or fid in exclude_ids:
-                continue
-            iw, ih = _orig_dims(fr)
-            page.append((fid, fr['path'], fr['checksum'], overall, matched, iw, ih))
-            if len(page) >= limit:
-                break
-
-        rows = [(fid, path, True, cs) for fid, path, cs, _o, _m, _iw, _ih in page]
-        scores_map = {fid: round(ov, 3) for fid, _p, _cs, ov, _m, _iw, _ih in page}
-        cards = _enrich_rows(rows, scores=scores_map)
-        by_fid = {c['id']: c for c in cards}
-        for fid, _p, _cs, _ov, matched, iw, ih in page:
-            c = by_fid.get(fid)
-            if c is None:
-                continue
-            c['ref'] = str(c['id'])
-            c['object_boxes'] = [
-                {'name': n, 'bbox': [float(b[0]), float(b[1]), float(b[2]), float(b[3])],
-                 'score': round(float(s), 3), 'image_width': iw, 'image_height': ih}
-                for n, s, b in matched
-            ]
-        return cards, False
-
-    @app.post('/api/locations/{location_id}/object-search')
-    def api_object_search(location_id: int, body: Optional[ObjectSearchBody] = None,
-                          names: List[str] = Query(default=[]), limit: int = 12):
-        # Selected object names ride in the query string (so swipe-stack refills, which
-        # only control the POST body's `exclude`, still carry the selection); the initial
-        # fetch also puts them in the body. Merge both, de-duped, preserving order.
-        if manual.get_location(location_id) is None:
-            raise HTTPException(status_code=404, detail='Location not found')
-        body = body or ObjectSearchBody()
-        sel = []
-        for n in list(names) + list(body.names):
-            if n and n not in sel:
-                sel.append(n)
-        exclude_ids = {int(x) for x in body.exclude if str(x).isdigit()}
-        cards, needs = _object_search(location_id, sel, exclude_ids, max(1, min(limit, 48)))
-        return {'results': cards, 'cards': cards, 'needs_object_index': needs}
-
-    @app.post('/api/locations/{location_id}/object-search/reject')
-    def api_object_search_reject(location_id: int, body: ObjectRejectBody):
-        """A rejected result's localized region(s) become location-specific NEGATIVES
-        ('looks similar but not what I mean')."""
-        if manual.get_location(location_id) is None:
-            raise HTTPException(status_code=404, detail='Location not found')
-        row = _file_or_404(body.file_id)
-        n = 0
-        for ob in body.object_boxes or []:
-            bbox = ob.get('bbox')
-            if not bbox or len(bbox) != 4:
-                continue
-            manual.add_location_negative(location_id, row['checksum'], bbox[0], bbox[1], bbox[2], bbox[3],
-                                         ob.get('image_width'), ob.get('image_height'),
-                                         object_name=(ob.get('name') or ''))
-            n += 1
-        return {'ok': True, 'added': n}
 
     @app.post('/api/locations/{location_id}/adopt-set')
     def api_location_adopt_set(location_id: int, body: AdoptSetBody):

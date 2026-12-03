@@ -6,7 +6,7 @@ are the library-wide candidate pool a marked query box is matched against.
 
 Decode happens ONCE per image (JPEG draft mode, in a thread pool) and the per-region
 embedding is batched by the encoder. NO keypoints are extracted here: geometric
-verification (object_matcher) is a query-time step over a small shortlist only.
+verification is a query-time step over a small shortlist only.
 
 SQLite safety: all DB access runs on the CALLER's thread; decode workers touch only PIL.
 

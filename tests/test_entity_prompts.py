@@ -267,8 +267,67 @@ def test_steering_button_wired_on_detail_pages():
     assert 'macro steering_summary(' in macros and 'macro temp_steering(' in macros
     for n in ('search.html', 'category_detail.html', 'set_detail.html'):
         assert 'temp_steering(' in read(n) and 'tempSteeringQuery' in read(n)
+    loc = read('location_detail.html')
+    assert "steering_summary('location'" in loc and "temp_steering('location'" in loc and 'tempSteeringQuery' in loc
     js = open(os.path.join(os.path.dirname(web.__file__), 'static', 'app.js'), encoding='utf-8').read()
     assert 'window.openSteeringModal' in js
+
+
+def _loc_names(client, loc, ids, model):
+    r = client.post(f'/api/locations/{loc}/similar-files?limit=500&model={model}', json={'exclude': []})
+    assert r.status_code == 200, r.text
+    rev = {v[0]: k for k, v in ids.items()}
+    return [rev[c['id']] for c in r.json()['cards'] if c['id'] in rev]
+
+
+def _loc_env(env):
+    app, db, manual, ids, client = env
+    # a member lying in a direction unrelated to every anchor, so the prompts decide the order
+    cs = 'member'.ljust(40, 'x')
+    fid = db.upsert_file_path('member.jpg', cs, size=10)
+    db.insert_siglip_embedding(fid, _vec(e6=1).tobytes(), 'siglip-test')
+    db.conn.commit()
+    loc = manual.create_location('Kitchen')
+    manual.add_file_location(cs, loc)
+    return db, manual, ids, client, loc
+
+
+@pytest.mark.parametrize('model', ['siglip', 'combined', 'place'])
+def test_location_prompts_steer_ranking(env, model):
+    db, manual, ids, client, loc = _loc_env(env)
+    assert client.post(f'/api/prompts/location/{loc}',
+                       json={'prompt': 'anchor-positive', 'polarity': 'positive'}).status_code == 200
+    names = _loc_names(client, loc, ids, model)
+    assert names[0] == 'near', names
+
+    client.post(f'/api/prompts/location/{loc}', json={'prompt': 'anchor-negative', 'polarity': 'negative'})
+    names = _loc_names(client, loc, ids, model)
+    assert names.index('far') > names.index('neutral'), names
+
+
+def test_location_prompts_do_not_leak_between_locations(env):
+    db, manual, ids, client, loc = _loc_env(env)
+    other = manual.create_location('Garage')
+    manual.add_file_location('member'.ljust(40, 'x'), other)
+    client.post(f'/api/prompts/location/{loc}', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+    assert _loc_names(client, loc, ids, 'siglip')[0] == 'near'
+    assert _loc_names(client, other, ids, 'siglip')[0] != 'near'
+
+
+def test_location_temp_prompts_steer_without_storing(env):
+    db, manual, ids, client, loc = _loc_env(env)
+    r = client.post(f'/api/locations/{loc}/similar-files?limit=500&model=siglip&temp_pos=anchor-positive',
+                    json={'exclude': []})
+    rev = {v[0]: k for k, v in ids.items()}
+    assert rev[r.json()['cards'][0]['id']] == 'near'
+    assert manual.list_entity_prompts('location', str(loc)) == []
+
+
+def test_location_dino_model_ignores_prompts(env):
+    db, manual, ids, client, loc = _loc_env(env)
+    client.post(f'/api/prompts/location/{loc}', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+    r = client.post(f'/api/locations/{loc}/similar-files?limit=500&model=dino', json={'exclude': []})
+    assert r.status_code == 200, r.text
 
 
 if __name__ == '__main__':

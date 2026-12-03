@@ -3372,14 +3372,6 @@ class Database(ThreadLocalDB):
         self.conn.commit()
         self._objreg_ver += 1  # invalidate anything keyed off the object-region version
 
-    def count_object_indexed_files(self) -> int:
-        """Number of distinct files that have at least one object-region row.
-        Used to show a "pending" status for the object-exemplar candidate pool."""
-        cursor = self.conn.cursor()
-        cursor.execute('SELECT COUNT(DISTINCT file_id) FROM object_region_embeddings')
-        row = cursor.fetchone()
-        return row[0] if row else 0
-
     def get_unobject_indexed_files(self, limit=None) -> list:
         """Return (id, path) for tracked files that have NO object_region_embeddings
         row. Mirrors get_unbody_indexed_files; the caller skips non-images, so there is no
@@ -3396,61 +3388,6 @@ class Database(ThreadLocalDB):
         else:
             cursor.execute(sql)
         return cursor.fetchall()
-
-    def get_object_regions_for_file(self, file_id):
-        """[((x1,y1,x2,y2), embedding_bytes), ...] for every region of one file, in
-        region order. [] if the file has not been object-indexed."""
-        cursor = self.conn.cursor()
-        cursor.execute(
-            'SELECT x1, y1, x2, y2, embedding FROM object_region_embeddings '
-            'WHERE file_id = ? ORDER BY tile_index', (file_id,))
-        return [((r[0], r[1], r[2], r[3]), r[4]) for r in cursor.fetchall()]
-
-    def iter_object_regions(self, batch_size=20000):
-        """Yield (file_ids: np.ndarray[int64], boxes: list[(x1,y1,x2,y2)],
-        matrix: np.ndarray[k, D] float32) chunks over ALL object-region rows, ordered
-        by id, up to batch_size rows per chunk — the RAM-bounded candidate pool for
-        object-exemplar search (mirrors iter_tile_embeddings). Each chunk's blobs are
-        joined and reshaped in a single allocation (D inferred from the first blob
-        length // 4). A malformed/empty blob is skipped with a printed WARNING (the
-        scan keeps going), and file_ids/boxes stay aligned to matrix rows because the
-        skipped row is dropped from all three."""
-        import numpy as np  # hook-allow: lazy — heavy
-        cursor = self.conn.cursor()
-        cursor.execute('SELECT id, file_id, x1, y1, x2, y2, embedding '
-                       'FROM object_region_embeddings ORDER BY id')
-        batch_fids = []
-        batch_boxes = []
-        batch_blobs = []
-        D = None
-
-        def _flush():
-            fids = np.array(batch_fids, dtype=np.int64)
-            matrix = np.frombuffer(b''.join(batch_blobs), np.float32).reshape(len(batch_blobs), D)
-            return fids, list(batch_boxes), matrix
-
-        for row_id, file_id, x1, y1, x2, y2, blob in cursor:
-            if not blob or (len(blob) % 4) != 0:
-                print(f"[iter_object_regions] WARNING: skipping row id {row_id} "
-                      f"(file_id {file_id}): blob length {len(blob) if blob else 0} not a float32 vector")
-                continue
-            row_D = len(blob) // 4
-            if D is None:
-                D = row_D
-            elif row_D != D:
-                print(f"[iter_object_regions] WARNING: skipping row id {row_id} "
-                      f"(file_id {file_id}): D={row_D} != expected D={D}")
-                continue
-            batch_fids.append(file_id)
-            batch_boxes.append((x1, y1, x2, y2))
-            batch_blobs.append(blob)
-            if len(batch_blobs) >= batch_size:
-                yield _flush()
-                batch_fids = []
-                batch_boxes = []
-                batch_blobs = []
-        if batch_blobs:
-            yield _flush()
 
     def has_object_detections(self, file_id: int) -> bool:
         """True if `media index` has already processed this file — a primary-frame
