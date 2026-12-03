@@ -855,14 +855,16 @@
   }
 
   function fetchAndLaunch() {
-    fetch(fetchMoreUrl(new Set(), 10), {
+    window.swipeFetchJson(fetchMoreUrl(new Set(), 10), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ exclude: [] }),
-    })
-      .then(function(r) { return r.ok ? r.json() : { cards: [] }; })
-      .then(function(data) { showModelNotice(data); launchStack(data.cards || []); })
-      .catch(function() { launchStack([]); });
+    }).then(function(data) { showModelNotice(data); launchStack(data.cards || []); },
+      function(err) {
+        // A failed first load is an error with Retry, never the "no more suggestions" empty state.
+        window.swipeReportLoadError(err);
+        window.swipeShowLoadError(document.getElementById('set-swipe-stack'), err, fetchAndLaunch);
+      });
   }
 
   // Flipping any suggestion toggle invalidates the cards already buffered in the stack

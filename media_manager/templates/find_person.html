@@ -436,15 +436,18 @@
       test = (riskyFloor + safeFloor) / 2;
       iter++;
       updateLine('Round ' + iter + ': testing threshold ' + test.toFixed(3) + ' — swipe these borderline faces.');
-      fetch(idBase() + '/calibration-batch?floor=' + test + '&ceiling=' + safeFloor + '&count=' + BATCH)
-        .then(function (r) { if (!r.ok) throw new Error('Request failed: ' + r.status); return r.json(); })
+      window.swipeFetchJson(idBase() + '/calibration-batch?floor=' + test + '&ceiling=' + safeFloor + '&count=' + BATCH)
         .then(function (data) {
           if (!data.results.length) { handleRound(true); return; }  // empty band → vacuously clean
           roundRejects = 0;
           roundActive = true;
           calStack.load(data.results);
-        })
-        .catch(function (err) { updateLine('Calibration failed: ' + err.message); });
+        }, function (err) {
+          // Failed round: error + Retry in the calibration stack area (not an empty band).
+          updateLine('Calibration failed: ' + err.message);
+          window.swipeReportLoadError(err);
+          window.swipeShowLoadError(document.getElementById('calib-swipe-stack'), err, runRound);
+        });
     }
 
     function handleRound(clean) {

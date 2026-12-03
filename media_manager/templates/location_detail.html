@@ -591,14 +591,16 @@
   }
 
   function fetchAndLaunch() {
-    fetch(fetchMoreUrl(10), {
+    window.swipeFetchJson(fetchMoreUrl(10), {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({exclude: []}),
-    })
-      .then(function(r) { return r.ok ? r.json() : {cards: []}; })
-      .then(function(data) { showModelNotice(data); launchStack(data.cards || []); })
-      .catch(function() { launchStack([]); });
+    }).then(function(data) { showModelNotice(data); launchStack(data.cards || []); },
+      function(err) {
+        // A failed first load is an error with Retry, never the "no more photos" empty state.
+        window.swipeReportLoadError(err);
+        window.swipeShowLoadError(document.getElementById('location-swipe-stack'), err, fetchAndLaunch);
+      });
   }
 
   // Changing the model resets the swipe buffer: refetch from scratch and relaunch

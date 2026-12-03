@@ -398,6 +398,76 @@
     return d.innerHTML;
   };
 
+  // Swipe-suggestion loading. A failed suggestions request (non-OK status, network
+  // error, unparseable body) must never look like "no suggestions left": pages and
+  // swipe-core.js go through these instead of hand-rolling a "not ok means empty" fallback.
+  // swipeFetchJson resolves with the parsed JSON on success (same value as r.json()) and
+  // otherwise throws an Error whose message is "Couldn't load suggestions (HTTP 500)",
+  // with .status (0 = network error) and .detail (the server's JSON `detail`, or '').
+  window.swipeFetchJson = async function (url, opts) {
+    const fail = function (message, status, detail) {
+      const err = new Error(message);
+      err.status = status;
+      err.detail = detail || '';
+      return err;
+    };
+    let resp;
+    try {
+      resp = await fetch(url, opts);
+    } catch (e) {
+      throw fail("Couldn't load suggestions (network error: " + e.message + ')', 0, '');
+    }
+    if (!resp.ok) {
+      let detail = '';
+      try {
+        const body = await resp.json();
+        if (body && body.detail != null) {
+          detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail);
+        }
+      } catch (e) { /* not JSON: no detail */ }
+      throw fail("Couldn't load suggestions (HTTP " + resp.status + ')', resp.status, detail);
+    }
+    try {
+      return await resp.json();
+    } catch (e) {
+      throw fail("Couldn't load suggestions (bad response: " + e.message + ')', resp.status, '');
+    }
+  };
+
+  // Logs a swipe-suggestion failure and raises one toast for it. Call once per failure.
+  window.swipeReportLoadError = function (err) {
+    console.error('Swipe suggestions failed to load:', err);
+    if (window.showToast) window.showToast(err.message + (err.detail ? ': ' + err.detail : ''), 'error');
+  };
+
+  // Replaces a stack element's contents with a visible error state and a Retry button
+  // (retryFn is called on click). Rendering only: reporting is swipeReportLoadError's job.
+  window.swipeShowLoadError = function (stackEl, err, retryFn) {
+    if (!stackEl) return;
+    const box = document.createElement('div');
+    box.className = 'swipe-empty swipe-load-error';
+    box.setAttribute('role', 'alert');
+    const title = document.createElement('p');
+    title.style.marginBottom = '6px';
+    title.textContent = err && err.message ? err.message : "Couldn't load suggestions";
+    box.appendChild(title);
+    if (err && err.detail) {
+      const detail = document.createElement('p');
+      detail.className = 'sub';
+      detail.style.marginBottom = '10px';
+      detail.textContent = err.detail;
+      box.appendChild(detail);
+    }
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn-similar swipe-retry-btn';
+    btn.textContent = 'Retry';
+    btn.addEventListener('click', function () { if (retryFn) retryFn(); });
+    box.appendChild(btn);
+    stackEl.innerHTML = '';
+    stackEl.appendChild(box);
+  };
+
   // Shared swipe-card metadata line — every swipe suggestion (faces/sets/
   // categories/tags) attaches the same filename/tags/sets/category/people
   // fields server-side (see web.py's _attach_file_meta / _enrich_rows), so this

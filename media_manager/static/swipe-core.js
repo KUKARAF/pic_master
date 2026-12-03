@@ -114,6 +114,10 @@ window.initSwipeStack = function (config) {
   let queue = (config.initialCards || []).slice(0, BUFFER_SIZE);
   const known = new Set(queue.map(c => c.ref)); // queued or already-decided refs
   let fetching = false;
+  // Error from the most recent refill when it failed (null after a success). With an
+  // empty queue it replaces the empty state with an error + Retry; with cards on screen
+  // those stay and the failure is only reported (toast) — the next refill retries.
+  let loadError = null;
   // Every one of these streams is an embedding-vs-whole-library (or
   // similar) scan server-side — real CPU cost, not a cheap lookup. Firing it
   // the instant the page loads meant just opening a couple of tabs could
@@ -195,6 +199,11 @@ window.initSwipeStack = function (config) {
       stackEl.innerHTML = '<div class="swipe-empty swipe-searching">SEARCHING<span class="dot">.</span><span class="dot">.</span><span class="dot">.</span></div>';
       return;
     }
+    // A failed load is not "nothing left": show the error + Retry instead.
+    if (loadError) {
+      window.swipeShowLoadError(stackEl, loadError, retryLoad);
+      return;
+    }
     if (typeof config.emptyStateHtml === 'function') {
       config.emptyStateHtml(stackEl);
     } else {
@@ -247,23 +256,25 @@ window.initSwipeStack = function (config) {
     if (!started || fetching || queue.length >= BUFFER_SIZE) return;
     fetching = true;
     let fetchedCards = [];
+    let failed = null;
     try {
       const need = BUFFER_SIZE - queue.length;
       const url = config.fetchMoreUrl(known, biasKey, biasAction, need);
       if (url) {
-        const resp = await fetch(url, {
+        const data = await window.swipeFetchJson(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ exclude: Array.from(known) }),
         });
-        if (resp.ok) {
-          const data = await resp.json();
-          fetchedCards = data.cards || [];
-        }
+        fetchedCards = data.cards || [];
       }
     } catch (e) {
-      // Silent — the buffer just stays smaller until the next swipe retries the fetch.
+      // Not "no suggestions": surfaced below, and the next refill (any render/decide
+      // that finds the buffer short) tries again.
+      failed = e;
     } finally {
+      loadError = failed;
+      if (failed) window.swipeReportLoadError(failed);   // once per failed request
       fetching = false;
       // Checked here, success or failure, fresh at resolution time (not "is
       // this the stack's very first fetch ever"): decide()'s
@@ -284,6 +295,14 @@ window.initSwipeStack = function (config) {
         render();
       }
     }
+  }
+
+  // Retry button on the load-error state: start the fetch first so the repaint shows
+  // SEARCHING… rather than the error again (same call-order rule as reset()).
+  function retryLoad() {
+    loadError = null;
+    maybeFetchMore();
+    render();
   }
 
   function sendRequest(req) {

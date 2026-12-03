@@ -571,12 +571,9 @@
   // Prompt stream: the same exclude-based batch endpoint the /files swipe stack used,
   // ranking the whole library against `query`. Cards are reshaped to feed items here.
   function promptPage() {
-    return fetch('/api/files/prompt-stream/next?' + new URLSearchParams({ query: query, count: '8' }).toString(), {
+    return window.swipeFetchJson('/api/files/prompt-stream/next?' + new URLSearchParams({ query: query, count: '8' }).toString(), {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ exclude: Object.keys(seen).map(Number) }),
-    }).then(function (r) {
-      if (!r.ok) throw new Error('Request failed: ' + r.status);
-      return r.json();
     }).then(function (d) {
       var cards = d.cards || [];
       return {
@@ -615,7 +612,12 @@
         loading = false;
         if (hasMore && feed.scrollHeight <= feed.clientHeight + 10) loadMore();
       })
-      .catch(function (e) { statusEl.textContent = 'Failed: ' + e.message; loading = false; });
+      .catch(function (e) {
+        // A failed prompt-stream page is an error (toast + console), not an empty feed.
+        if (source === 'prompt' && window.swipeReportLoadError) window.swipeReportLoadError(e);
+        statusEl.textContent = 'Failed: ' + e.message + (e.detail ? ' (' + e.detail + ')' : '');
+        loading = false;
+      });
   }
 
   feed.addEventListener('scroll', function () {
