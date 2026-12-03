@@ -1,0 +1,98 @@
+"""Shared swipe-stack controls: buffer-size slider + auto-approve (macro + app.js helper)."""
+import json
+import pathlib
+import shutil
+import subprocess
+
+import jinja2
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent / 'media_manager'
+TEMPLATES = ROOT / 'templates'
+
+
+def _render(prefix='tag', thr=0.65):
+    env = jinja2.Environment(loader=jinja2.FileSystemLoader(str(TEMPLATES)))
+    tpl = env.from_string("{% import '_macros.html' as m %}{{ m.swipe_controls(prefix, thr) }}")
+    return tpl.render(prefix=prefix, thr=thr)
+
+
+def test_macro_renders_both_controls_off_by_default():
+    html = _render('tag')
+    for suffix in ('buffer-size-slider', 'buffer-size-value', 'auto-approve-toggle',
+                   'auto-approve-threshold', 'auto-approve-note', 'auto-approve-countdown'):
+        assert f'id="tag-{suffix}"' in html
+    assert 'value="0.65"' in html
+    # the toggle must never be rendered pre-checked
+    assert 'id="tag-auto-approve-toggle" checked' not in html and 'checked' not in html
+
+
+@pytest.mark.parametrize('page,prefix', [('search.html', 'tag'), ('set_detail.html', 'set'),
+                                         ('category_detail.html', 'category')])
+def test_pages_use_shared_controls(page, prefix):
+    src = (TEMPLATES / page).read_text()
+    assert f"macros.swipe_controls('{prefix}', 0.65)" in src
+    assert f"prefix: '{prefix}'" in src and 'wireSwipeAutoControls' in src
+    assert 'swipeCtl.onTopCardChange' in src and 'swipeCtl.bufferSize()' in src
+
+
+@pytest.mark.parametrize('page', ['search.html', 'set_detail.html', 'category_detail.html'])
+def test_pages_render_via_jinja_parse(page):
+    jinja2.Environment(loader=jinja2.FileSystemLoader(str(TEMPLATES))).get_template(page)
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='node not installed')
+def test_helper_safety_behaviour_in_node(tmp_path):
+    js = r"""
+const fs = require('fs');
+const els = {};
+function el(id, extra) { const e = Object.assign({id, style:{}, listeners:{}, value:'', checked:false,
+  textContent:'', innerHTML:'', firstChild:null, min:'10', max:'200', tagName:'INPUT', type:'text',
+  addEventListener(t, f){ (this.listeners[t] = this.listeners[t]||[]).push(f); },
+  querySelector(){ return null; }}, extra||{}); els[id]=e; return e; }
+['buffer-size-slider','buffer-size-value','auto-approve-toggle','auto-approve-threshold',
+ 'auto-approve-note','auto-approve-countdown'].forEach(n => el('p-'+n));
+els['p-auto-approve-toggle'].type='checkbox'; els['p-auto-approve-threshold'].type='number';
+els['p-auto-approve-threshold'].value='0.65'; els['p-auto-approve-toggle'].checked = true; // must be reset
+global.document = { getElementById: id => els[id] || null, activeElement: null };
+global.localStorage = { _d:{}, getItem(k){return this._d[k]??null;}, setItem(k,v){this._d[k]=String(v);} };
+global.window = global;
+let timers = [];
+global.setTimeout = (f, ms) => { timers.push(f); return timers.length; };
+global.clearTimeout = (h) => { timers[h-1] = null; };
+global.setInterval = () => 0; global.clearInterval = () => {};
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const a = src.indexOf('window.wireSwipeAutoControls = function');
+const b = src.indexOf('// A plain <input type="range"> mirroring', a);
+new Function(src.slice(a, b))();
+let decided = 0; let top = null;
+const stack = { decide: () => { decided++; }, getTopCard: () => top, setBufferSize(){} };
+const ctl = window.wireSwipeAutoControls({ prefix:'p', kind:'t', getStack: () => stack,
+  isMember: c => !!c.member });
+const out = {};
+out.toggleResetOff = els['p-auto-approve-toggle'].checked === false;
+const fire = (card) => { timers = []; top = card; ctl.onTopCardChange(card); const f = timers.filter(Boolean).pop(); if (f) f(); return decided; };
+// toggle off -> nothing
+out.offNoFire = fire({score:0.9}) === 0;
+els['p-auto-approve-toggle'].checked = true;
+out.above = fire({score:0.9}) === 1;
+out.below = fire({score:0.5}) === 1;
+out.noScore = fire({}) === 1;
+out.member = fire({score:0.9, member:true}) === 1;
+document.activeElement = { tagName:'INPUT', type:'text' };
+out.focused = fire({score:0.9}) === 1;
+document.activeElement = null;
+// hard cap
+decided = 0;
+for (let i = 0; i < 60; i++) fire({score:0.9});
+out.cap = decided === 49;
+out.capToggleOff = els['p-auto-approve-toggle'].checked === false;
+console.log(JSON.stringify(out));
+"""
+    f = tmp_path / 't.js'
+    f.write_text(js)
+    r = subprocess.run(['node', str(f), str(ROOT / 'static' / 'app.js')],
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert all(out.values()), out

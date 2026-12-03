@@ -1,3 +1,57 @@
+{#
+  swipe_controls(prefix, default_threshold=0.65, buffer=True, auto=True)
+  ======================================================================
+  Shared "load until you have X cards" slider + "auto-approve above a match
+  score" controls for ANY page with a swipe stack (swipe-core.js). Markup here,
+  behaviour in app.js window.wireSwipeAutoControls (ONE implementation).
+
+  A page must provide:
+    1. {{ macros.swipe_controls('mypage') }} somewhere above the stack.
+       prefix names the DOM ids: mypage-buffer-size-slider/-value,
+       mypage-auto-approve-toggle/-threshold/-note/-countdown.
+    2. In its script, AFTER app.js is loaded:
+         const ctl = wireSwipeAutoControls({
+           prefix: 'mypage',            // same as the macro
+           kind: 'mypage',              // localStorage key suffix (buffer + threshold)
+           getStack: () => stackHandle, // the initSwipeStack() handle; a function so a
+                                        // page that relaunches its stack stays correct
+           defaultThreshold: 0.65,      // same as the macro's default_threshold
+           getScore: (card) => card.score,    // OPTIONAL: numeric similarity of the card
+                                              // (default card.score); non-number = never fires
+           isMember: (card) => false,   // OPTIONAL: true if card is already a member
+           approve: (card) => stack.decide('confirm'), // OPTIONAL; default is
+                                        // getStack().decide('confirm'), i.e. exactly the
+                                        // manual swipe-up path (same API/negatives/undo).
+         });
+    3. Pass ctl.bufferSize() as initSwipeStack's `bufferSize` option and
+       ctl.onTopCardChange as its `onTopCardChange` option (the stack code calls it
+       with the new top card, or null).
+  Safety (enforced by the helper, do not reimplement): toggle is ALWAYS off on page
+  load (only the threshold and buffer size persist, per `kind`); a visible 3s
+  countdown with Cancel precedes every auto-approve; never fires while a text/number
+  input, textarea or select is focused, when the card has no numeric score, when
+  isMember(card) is true, or after 50 consecutive auto-approvals (toggle is switched
+  off and the user must re-tick it).
+  Default thresholds: 0.65 on the tag, set and category pages.
+#}
+{% macro swipe_controls(prefix, default_threshold=0.65, buffer=True, auto=True) %}{% if buffer %}<label class="sub" style="display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+  Keep searching until
+  <input type="range" id="{{ prefix }}-buffer-size-slider" min="10" max="200" step="10" value="10">
+  <span id="{{ prefix }}-buffer-size-value">10</span>
+  are found
+</label>{% endif %}{% if auto %}
+<div class="sub" style="display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+  <label style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+    <input type="checkbox" id="{{ prefix }}-auto-approve-toggle">
+    Auto-approve above threshold
+    <input type="number" id="{{ prefix }}-auto-approve-threshold" min="0" max="1" step="0.01" value="{{ '%.2f' % default_threshold }}"
+           style="width:70px;"
+           title="Suggestions whose own score is at/above this are approved automatically after a short countdown. Raise it if auto-approved matches turn out wrong.">
+  </label>
+  <span id="{{ prefix }}-auto-approve-note" style="font-size:0.85em;">Off by default and resets on every page load. Writes data: approves exactly like a manual swipe-up, stops after 50 in a row.</span>
+  <span id="{{ prefix }}-auto-approve-countdown" style="display:none;color:#b45309;font-weight:600;"></span>
+</div>{% endif %}{% endmacro %}
+
 {# Shared tag/set/recognized-people chip block for every card, whether it comes
    from the `card()` macro below or one of the JS-built cards (set-detail's
    "suggested images" infinite scroll) that mirror this exact markup. #}

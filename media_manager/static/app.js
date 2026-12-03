@@ -439,6 +439,120 @@
     });
   };
 
+  // Shared buffer-size slider + auto-approve for every swipe-stack page. Markup:
+  // _macros.html swipe_controls(prefix); the contract a page must satisfy is
+  // documented in the comment block above that macro.
+  window.wireSwipeAutoControls = function (opts) {
+    const prefix = opts.prefix;
+    const kind = opts.kind || prefix;
+    const HARD_CAP = 50;
+    const COUNTDOWN_MS = 3000;
+    const getStack = opts.getStack || function () { return null; };
+    const getScore = opts.getScore || function (c) { return c.score; };
+    const isMember = opts.isMember || function () { return false; };
+    const defaultThreshold = opts.defaultThreshold != null ? opts.defaultThreshold : 0.65;
+    const KEY_BUF = 'mm_swipe_buffer_' + kind;
+    const KEY_THR = 'mm_swipe_threshold_' + kind;
+    const $ = function (s) { return document.getElementById(prefix + '-' + s); };
+    function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+    function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+
+    // ---- buffer size ("keep searching until X are found") ----
+    const slider = $('buffer-size-slider');
+    const sliderVal = $('buffer-size-value');
+    if (slider) {
+      const saved = parseInt(lsGet(KEY_BUF), 10);
+      if (saved >= parseInt(slider.min, 10) && saved <= parseInt(slider.max, 10)) slider.value = String(saved);
+      if (sliderVal) sliderVal.textContent = slider.value;
+      slider.addEventListener('input', function () { if (sliderVal) sliderVal.textContent = slider.value; });
+      slider.addEventListener('change', function () {
+        lsSet(KEY_BUF, slider.value);
+        const st = getStack();
+        if (st && st.setBufferSize) st.setBufferSize(parseInt(slider.value, 10));
+      });
+    }
+
+    // ---- auto-approve (toggle is never restored as ON; only the threshold persists) ----
+    const toggle = $('auto-approve-toggle');
+    const thr = $('auto-approve-threshold');
+    const note = $('auto-approve-note');
+    const cd = $('auto-approve-countdown');
+    let timer = null, tick = null, streak = 0;
+    if (thr) {
+      const sv = parseFloat(lsGet(KEY_THR));
+      thr.value = (isFinite(sv) && sv >= 0 && sv <= 1 ? sv : defaultThreshold).toFixed(2);
+    }
+    if (toggle) toggle.checked = false;
+
+    function cancel() {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (tick) { clearInterval(tick); tick = null; }
+      if (cd) { cd.style.display = 'none'; cd.textContent = ''; }
+    }
+    function inputFocused() {
+      const el = document.activeElement;
+      if (!el) return false;
+      if (el.isContentEditable) return true;
+      const tag = (el.tagName || '').toLowerCase();
+      if (tag === 'textarea' || tag === 'select') return true;
+      if (tag !== 'input') return false;
+      const t = (el.type || 'text').toLowerCase();
+      return !(t === 'checkbox' || t === 'radio' || t === 'range' || t === 'button' || t === 'submit');
+    }
+    function arm(card) {
+      cancel();
+      if (!toggle || !toggle.checked || !card) return;
+      const threshold = parseFloat(thr.value);
+      const score = getScore(card);
+      if (!isFinite(threshold) || typeof score !== 'number' || !isFinite(score) || score < threshold) return;
+      if (isMember(card) || inputFocused()) return;
+      const end = Date.now() + COUNTDOWN_MS;
+      function render() {
+        if (!cd) return;
+        cd.innerHTML = 'Auto-approving in ' + Math.max(1, Math.ceil((end - Date.now()) / 1000)) +
+          's (score ' + score.toFixed(2) + ') <button type="button" class="btn-similar" style="font-size:0.85em;padding:2px 8px;">Cancel</button>';
+        cd.style.display = '';
+        const b = cd.querySelector('button');
+        if (b) b.addEventListener('click', cancel);
+      }
+      render();
+      tick = setInterval(function () {
+        if (cd && cd.firstChild) {
+          const n = Math.max(1, Math.ceil((end - Date.now()) / 1000));
+          cd.firstChild.textContent = 'Auto-approving in ' + n + 's (score ' + score.toFixed(2) + ') ';
+        }
+      }, 250);
+      timer = setTimeout(function () {
+        cancel();
+        const st = getStack();
+        // Re-validate: the user may have started typing or the top card changed.
+        if (!toggle.checked || !st || inputFocused()) return;
+        if (st.getTopCard && st.getTopCard() !== card) return;
+        streak++;
+        if (streak >= HARD_CAP) {
+          toggle.checked = false;
+          if (note) note.textContent = 'Auto-approve paused after ' + HARD_CAP + ' in a row \u2014 review the results, then tick it again to continue.';
+        }
+        if (opts.approve) opts.approve(card); else st.decide('confirm');
+      }, COUNTDOWN_MS);
+    }
+    if (toggle) toggle.addEventListener('change', function () {
+      streak = 0;
+      const st = getStack();
+      if (toggle.checked) arm(st && st.getTopCard ? st.getTopCard() : null); else cancel();
+    });
+    if (thr) thr.addEventListener('change', function () {
+      lsSet(KEY_THR, thr.value);
+      const st = getStack();
+      arm(st && st.getTopCard ? st.getTopCard() : null);
+    });
+    return {
+      bufferSize: function () { return slider ? parseInt(slider.value, 10) : 10; },
+      onTopCardChange: arm,
+      cancel: cancel,
+    };
+  };
+
   // A plain <input type="range"> mirroring its live value into a label span
   // on every drag tick — the one piece genuinely identical across every
   // threshold slider in the app (find_person.html's expand-search slider,

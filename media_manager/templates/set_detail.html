@@ -120,12 +120,8 @@
   </select>
 </label>
 <div id="set-model-notice" class="sub" style="display:none;margin-bottom:10px;color:#b45309;"></div>
-<label class="sub" style="display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
-  Keep searching until
-  <input type="range" id="set-buffer-size-slider" min="10" max="200" step="10" value="10">
-  <span id="set-buffer-size-value">10</span>
-  are found
-</label>
+{# Set suggestions: auto-approve threshold default 0.65 (matches category/find_person). #}
+{{ macros.swipe_controls('set', 0.65) }}
 {{ macros.temp_steering('set', set.id, set.name) }}
 <div style="display:flex;gap:32px;align-items:flex-start;flex-wrap:wrap;">
   <div class="swipe-page" id="set-swipe-page" style="flex:1;min-width:300px;">
@@ -772,9 +768,11 @@
   // proxy's setBufferSize always delegates to whichever stackHandle is current,
   // so the slider element (static page markup, not part of the stack's own
   // regenerated DOM) never accumulates a duplicate listener per relaunch.
-  wireBufferSizeSlider({
-    setBufferSize: function(n) { if (stackHandle) stackHandle.setBufferSize(n); },
-  }, 'set-buffer-size-slider', 'set-buffer-size-value');
+  const swipeCtl = window.wireSwipeAutoControls({
+    prefix: 'set', kind: 'set', defaultThreshold: 0.65,
+    getStack: function() { return stackHandle; },
+    isMember: function(card) { return !!(card.is_member || card.already_member || card.in_set); },
+  });
 
   function fetchMoreUrl(known, need) {
     const avoidToggle = document.getElementById('set-avoid-existing-toggle');
@@ -790,11 +788,11 @@
   }
 
   function launchStack(initialCards) {
-    const bufferSizeSlider = document.getElementById('set-buffer-size-slider');
     stackHandle = initSwipeStack({
       stackElId: 'set-swipe-stack',
       initialCards: initialCards,
-      bufferSize: bufferSizeSlider ? parseInt(bufferSizeSlider.value, 10) : 10,
+      bufferSize: swipeCtl.bufferSize(),
+      onTopCardChange: swipeCtl.onTopCardChange,
       fetchMoreUrl: function(known, biasKey, biasAction, need) {
         return fetchMoreUrl(known, need);
       },

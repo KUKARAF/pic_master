@@ -21,15 +21,10 @@
     <input type="range" id="category-temperature-slider" min="0" max="1" step="0.01" value="{{ category.temperature }}">
     <span id="category-temperature-value">{{ '%.2f' % category.temperature }}</span>
   </label>
-  <label class="sub" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-    <input type="checkbox" id="category-auto-approve-toggle">
-    Auto-approve above threshold
-    <input type="number" id="category-auto-approve-threshold" min="0" max="1" step="0.01" value="0.65"
-           style="display:none;width:70px;"
-           title="Suggestions at/above this similarity are confirmed automatically — raise it if auto-approved matches turn out wrong.">
-  </label>
   {{ macros.sort_controls(sort, order) }}
 </div>
+{# Category suggestions: threshold default 0.65 (cosine similarity, same as find_person). #}
+{{ macros.swipe_controls('category', 0.65) }}
 
 {% if files %}
 <div class="grid" data-queue-source="Category: {{ category.name }}">
@@ -126,29 +121,21 @@
     });
   }
 
-  // Auto-approve above a threshold (same pattern as the faces find-person review).
-  // Categories are multi-valued and independent, so there's no "better rival"
-  // guard to worry about — just confirm any card scoring >= the threshold.
-  const catAutoToggle = document.getElementById('category-auto-approve-toggle');
-  const catAutoThreshold = document.getElementById('category-auto-approve-threshold');
-  let catAutoHandle = null;
-  function cancelAutoApprove() {
-    if (catAutoHandle) { clearTimeout(catAutoHandle); catAutoHandle = null; }
-  }
-  function armAutoApprove(card) {
-    cancelAutoApprove();
-    if (!catAutoToggle || !catAutoToggle.checked || !card) return;
-    const threshold = parseFloat(catAutoThreshold.value);
-    if (!isFinite(threshold) || card.score < threshold) return;
-    catAutoHandle = setTimeout(function() { catAutoHandle = null; stack.decide('confirm'); }, 0);
-  }
+  // Buffer size + auto-approve: shared helper (see _macros.html swipe_controls).
+  // Categories are multi-valued and independent, so there is no "better rival"
+  // guard; approve = the stack's own confirm (same path as a manual swipe-up).
+  const swipeCtl = window.wireSwipeAutoControls({
+    prefix: 'category', kind: 'category', defaultThreshold: 0.65,
+    getStack: function() { return stack; },
+  });
 
   const stack = window.initSwipeStack({
     stackElId: 'category-swipe-stack',
     confirmBtnId: 'category-swipe-confirm-btn',
     rejectBtnId: 'category-swipe-reject-btn',
     initialCards: [],
-    onTopCardChange: (card) => armAutoApprove(card),
+    bufferSize: swipeCtl.bufferSize(),
+    onTopCardChange: swipeCtl.onTopCardChange,
     fetchMoreUrl: (excludeSet, biasKey, biasAction, need) =>
       `/api/categories/${categoryId}/suggestions/next?count=${need || 10}${window.tempSteeringQuery ? window.tempSteeringQuery() : ''}`,
     renderCard: (card) => ({
@@ -175,15 +162,6 @@
   });
 
   document.addEventListener('tempsteering:change', function() { stack.reset(); });
-
-  if (catAutoToggle) {
-    catAutoToggle.addEventListener('change', function() {
-      catAutoThreshold.style.display = catAutoToggle.checked ? 'inline-block' : 'none';
-      if (catAutoToggle.checked) armAutoApprove(stack.getTopCard());
-      else cancelAutoApprove();
-    });
-    catAutoThreshold.addEventListener('change', function() { armAutoApprove(stack.getTopCard()); });
-  }
 })();
 </script>
 {% endblock %}

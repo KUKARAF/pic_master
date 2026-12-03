@@ -70,6 +70,8 @@
               {% if not (dino_status and dino_status.status == 'done') %}disabled title="{{ 'Retrain the DINOv2 model for this tag (embedding model changed)' if dino_status and dino_status.status == 'needs_retrain' else 'Train a DINOv2 model for this tag first' }}"{% endif %}>▶ Review with DINOv2</button>
     </div>
     <div class="swipe-stack-wrap" id="tag-swipe-stack" style="display:none;"></div>
+    {# Tag suggestions: auto-approve threshold default 0.65 (match score). #}
+    {{ macros.swipe_controls('tag', 0.65) }}
     {{ macros.temp_steering('tag', tag) }}
   </div>
 
@@ -257,6 +259,11 @@ document.querySelectorAll('.tag-cancel-btn').forEach(function(btn) {
   const tagLabel = {{ tag | tojson }};
   if (!tagLabel || !window.initSwipeStack) return;
 
+  const swipeCtl = window.wireSwipeAutoControls({
+    prefix: 'tag', kind: 'tag', defaultThreshold: 0.65,
+    getStack: function() { return tagStack; },
+    // YOLO/SigLIP/DINO scores are on different scales; the threshold applies to whichever is shown.
+  });
   const chooser = document.getElementById('tag-review-chooser');
   const stackWrap = document.getElementById('tag-swipe-stack');
 
@@ -265,6 +272,8 @@ document.querySelectorAll('.tag-cancel-btn').forEach(function(btn) {
       stackElId: 'tag-swipe-stack',
       initialCards: [],
       autoStart: true,
+      bufferSize: swipeCtl.bufferSize(),
+      onTopCardChange: swipeCtl.onTopCardChange,
       fetchMoreUrl: function(excludeSet, biasKey, biasAction, need) {
         if (mode !== 'default') {
           return '/api/tags/' + encodeURIComponent(tagLabel) + '/suggestions/next-by-model?model=' +
