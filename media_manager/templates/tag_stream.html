@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+
+{% block title %}Tag stream — media{% endblock %}
+
+{% block content %}
+<div class="page-heading">
+  <h1>Prompt-anchored tag stream</h1>
+  <span class="sub">Describe what to find, then swipe to tag it — works even with zero existing examples of that tag.</span>
+</div>
+
+<div class="swipe-page" style="padding:0;max-width:640px;">
+  <form id="tag-stream-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:16px;">
+    <input type="text" id="tag-stream-query" placeholder="Describe what to find, e.g. &quot;a red car&quot;"
+           style="flex:1;min-width:220px;padding:6px 8px;" autocomplete="off" required>
+    <input type="text" id="tag-stream-label" placeholder="Tag to apply, e.g. &quot;car&quot;"
+           style="flex:1;min-width:140px;padding:6px 8px;" autocomplete="off" required>
+    <button type="submit" class="btn-similar" id="tag-stream-start-btn">▶ Start</button>
+  </form>
+  <div class="swipe-stack-wrap" id="tag-stream-stack" style="display:none;"></div>
+</div>
+
+{% if all_tags %}
+<div style="margin-top:28px;min-width:160px;max-width:220px;">
+  <div class="section-title" style="margin-bottom:8px;">Known Tags</div>
+  <ul style="list-style:none;padding:0;margin:0;">
+    {% for label, count in all_tags %}
+    <li style="margin-bottom:6px;">
+      <a href="/search?tag={{ label | urlencode }}" style="font-weight:500;">{{ label }}</a>
+      <span style="color:#728C72;font-size:0.85em;"> ({{ count }})</span>
+    </li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/swipe-core.js"></script>
+<script>
+(function() {
+  const form = document.getElementById('tag-stream-form');
+  const queryInput = document.getElementById('tag-stream-query');
+  const labelInput = document.getElementById('tag-stream-label');
+  const stackWrap = document.getElementById('tag-stream-stack');
+
+  // Prefill the tag field from the query text until the user edits it
+  // themselves — "a red car" -> "a red car" is a fine starting tag name,
+  // but the two are deliberately separate fields (e.g. query "red car",
+  // tag just "car") so this never overwrites a manual edit.
+  let labelTouched = false;
+  labelInput.addEventListener('input', function() { labelTouched = true; });
+  queryInput.addEventListener('input', function() {
+    if (!labelTouched) labelInput.value = queryInput.value;
+  });
+
+  form.addEventListener('submit', function(e) {
+    e.preventDefault();
+    const query = queryInput.value.trim();
+    const label = labelInput.value.trim();
+    if (!query || !label) return;
+    form.style.display = 'none';
+    stackWrap.style.display = '';
+
+    window.initSwipeStack({
+      stackElId: 'tag-stream-stack',
+      initialCards: [],
+      autoStart: true,
+      fetchMoreUrl: function(excludeSet, biasKey, biasAction, need) {
+        const params = new URLSearchParams({
+          count: String(need || 10), label: label, query: query,
+        });
+        if (biasKey) { params.set('bias_file_id', biasKey); params.set('bias', biasAction); }
+        return '/api/tag-stream/suggestions/next?' + params.toString();
+      },
+      renderCard: function(card) {
+        return {
+          imageUrl: '/thumb/' + card.file_id,
+          questionHtml: 'Tag this <strong>' + escapeHtml(label) + '</strong>?',
+          scoreText: 'match score ' + card.score.toFixed(2),
+          metaHtml: swipeCardMeta(card),
+          originalUrl: '/photo/' + card.file_id,
+        };
+      },
+      // Same bbox-aware persistence as the label-review stream (search.html):
+      // a stored detection box -> a real spatial tag; no box -> whole-image.
+      onConfirm: function(card) {
+        if (card.bbox && card.bbox.length === 4) {
+          return { url: '/api/files/' + card.file_id + '/tags/region', method: 'POST',
+            body: { label: label, bbox: card.bbox, normalized: true, polarity: 'positive',
+                    image_width: card.image_width, image_height: card.image_height } };
+        }
+        return { url: '/api/files/' + card.file_id + '/tags', method: 'POST',
+          body: { tag: label, polarity: 'positive' } };
+      },
+      onReject: function(card) {
+        if (card.bbox && card.bbox.length === 4) {
+          return { url: '/api/files/' + card.file_id + '/tags/region', method: 'POST',
+            body: { label: label, bbox: card.bbox, normalized: true, polarity: 'negative',
+                    image_width: card.image_width, image_height: card.image_height } };
+        }
+        return { url: '/api/files/' + card.file_id + '/tags', method: 'POST',
+          body: { tag: label, polarity: 'negative' } };
+      },
+      onUndo: function(card, action) {
+        const polarity = action === 'confirm' ? 'positive' : 'negative';
+        const params = new URLSearchParams({ label: label, polarity: polarity });
+        if (card.bbox && card.bbox.length === 4) params.set('spatial', 'true');
+        return { url: '/api/files/' + card.file_id + '/tags-by-label?' + params.toString(), method: 'DELETE' };
+      },
+      emptyStateHtml: '<div class="swipe-empty">No more matches for &quot;' + escapeHtml(query) + '&quot; right now.</div>',
+    });
+  });
+})();
+</script>
+{% endblock %}

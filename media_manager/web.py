@@ -8126,7 +8126,8 @@ def create_app(data_root: str) -> FastAPI:
                                 round(float(det[2] / w), 4), round(float(det[3] / h), 4)]
         return cards
 
-    def _next_tag_suggestions(label, count, exclude_ids, bias_file_id=None, bias=None, model=TAG_DEFAULT_SPACE):
+    def _next_tag_suggestions(label, count, exclude_ids, bias_file_id=None, bias=None, model=TAG_DEFAULT_SPACE,
+                              text_vec=None):
         """Rank not-yet-decided files against the Rocchio-adjusted centroid of files
         already positively tagged `label`, pulled AWAY from the mean direction of files
         explicitly rejected for this label (whole-image negative rows), in embedding
@@ -8147,20 +8148,30 @@ def create_app(data_root: str) -> FastAPI:
         itself is constant for the whole stream, so biasing on it would be a
         no-op). Unlike the categorical identity-match bias faces use, this blends
         a continuous file-to-file similarity signal into the file-to-centroid
-        score, since there's no discrete identity dimension to bias tags by."""
+        score, since there's no discrete identity dimension to bias tags by.
+
+        text_vec (float32[D], SigLIP 2 model only): a text-embedded query folded
+        in as an extra always-present "positive", exactly how a confirmed photo
+        would be. This is what lets /tag-stream rank a brand-new label with zero
+        confirmed examples yet — without it, centroid is None and nothing is
+        returned for a label nobody has tagged before."""
 
         if model not in TAG_SPACE_MODELS:
             raise HTTPException(status_code=400, detail=f'Unknown model {model!r}')
+        if text_vec is not None and model != 'siglip':
+            raise HTTPException(status_code=400, detail='text_vec is only valid with model=siglip')
         member_checksums = manual.get_files_by_tag(label, limit=1000)
         member_ids = [r['id'] for r in db.get_files_by_checksums(member_checksums)]
-        member_embeddings = _tag_space_member_embeddings(model, member_ids)
+        member_embeddings = [e for _fid, e in _tag_space_member_embeddings(model, member_ids)]
+        if text_vec is not None:
+            member_embeddings.append(np.ascontiguousarray(text_vec, dtype=np.float32).tobytes())
         # Whole-image negatives only: a region hard-negative says 'not X in THIS box',
         # which doesn't make the photo a non-example of the tag as a whole.
         rejected_checksums = [cs for cs, pol in manual.get_whole_image_tag_polarities(label).items()
                               if pol == 'negative']
         rejected_ids = [r['id'] for r in db.get_files_by_checksums(rejected_checksums)]
         rejected_embeddings = _tag_space_member_embeddings(model, rejected_ids)
-        centroid = adjusted_centroid([e for _fid, e in member_embeddings],
+        centroid = adjusted_centroid(member_embeddings,
                                      [e for _fid, e in rejected_embeddings])
         if centroid is None:
             return []
@@ -8187,6 +8198,38 @@ def create_app(data_root: str) -> FastAPI:
         exclude_ids = {int(x) for x in body.exclude if x.isdigit()}
         bias_id = int(bias_file_id) if bias_file_id.strip().isdigit() else None
         cards = _next_tag_suggestions(label, count, exclude_ids, bias_id, bias or None, model=model)
+        return {'cards': cards}
+
+    # ------------------------------------------------------------------
+    # Prompt-anchored tag stream: rank the whole library against a free-text
+    # SigLIP 2 query (no prior tagged examples needed — see _next_tag_suggestions'
+    # text_vec param) and swipe to tag. Confirm/reject write through the exact
+    # same endpoints the label-review stream above uses, so a stream started
+    # from a text prompt and one started from a known label converge onto the
+    # same tag data the moment there are a few confirmed examples.
+    # ------------------------------------------------------------------
+
+    @app.get('/tag-stream', response_class=HTMLResponse)
+    def tag_stream_page(request: Request):
+        return templates.TemplateResponse(request, 'tag_stream.html', {
+            'all_tags': manual.list_all_tags(),
+            'all_categories': _all_categories_for_nav(),
+        })
+
+    @app.post('/api/tag-stream/suggestions/next')
+    def api_tag_stream_next(body: SwipeExcludeBody, label: str, query: str, count: int = 10,
+                             bias_file_id: str = '', bias: str = ''):
+        label = label.strip()
+        query = query.strip()
+        if not label:
+            raise HTTPException(status_code=400, detail='label must not be empty')
+        if not query:
+            raise HTTPException(status_code=400, detail='query must not be empty')
+        exclude_ids = {int(x) for x in body.exclude if x.isdigit()}
+        bias_id = int(bias_file_id) if bias_file_id.strip().isdigit() else None
+        text_vec = _get_siglip_embedder().embed_text(query)
+        cards = _next_tag_suggestions(label, count, exclude_ids, bias_id, bias or None,
+                                      model='siglip', text_vec=text_vec)
         return {'cards': cards}
 
     # ------------------------------------------------------------------
