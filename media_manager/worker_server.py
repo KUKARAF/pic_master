@@ -1637,7 +1637,13 @@ def build_app():
         if handler is None:
             return Response(status_code=404, content=b"unknown op")
         body = await request.body()
-        packed = await run_in_threadpool(handler, op, body, None, None, None, None)
+        try:
+            packed = await run_in_threadpool(handler, op, body, None, None, None, None)
+        except Exception as e:  # hook-allow: broad -- last-resort: a handler escaping its own catch must not become a bare HTTP 500
+            _log_handler_error(op, e)
+            packed = worker_protocol.pack({
+                "results": [], "siglip_model": None, "dino_model": None, "gpu_seconds": 0.0,
+                "proto": worker_protocol.EMBED_PROTOCOL_VERSION, "error": f"{type(e).__name__}: {e}"})
         return Response(content=packed, media_type="application/msgpack")
 
     return app

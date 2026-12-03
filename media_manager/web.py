@@ -750,6 +750,19 @@ def _get_dino_embedder():
     return _dino_embedder_local
 
 
+def _embed_body_crops(crops):
+    """body_index.embed_crops with worker failures turned into clean JSON errors:
+    WorkerUnavailable -> 503, WorkerError / RuntimeError (transport, HTTP 500 from the
+    worker, wrong-model vectors) / ValueError (a crop the worker could not embed) -> 502.
+    Without this they escape as a bare unhandled 500."""
+    try:
+        return body_index.embed_crops(_get_body_embedder(), crops)
+    except worker_client.WorkerUnavailable as exc:
+        raise HTTPException(status_code=503, detail=f'Body embedding worker unavailable: {exc}')
+    except (WorkerError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail=f'Body embedding failed: {exc}')
+
+
 def _get_body_embedder():
     """Embedder for body (person-crop) vectors: DINOv2-L by default, SigLIP 2 with
     MEDIA_BODY_MODEL=siglip (see body_index)."""
@@ -5072,6 +5085,8 @@ def create_app(data_root: str) -> FastAPI:
         if len(body.bbox) != 4:
             raise HTTPException(status_code=400, detail='bbox must be [x1, y1, x2, y2]')
         x1, y1, x2, y2 = body.bbox
+        if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+            raise HTTPException(status_code=400, detail='bbox must be finite numbers')
         if x2 <= x1 or y2 <= y1 or (x2 - x1) < 20 or (y2 - y1) < 20:
             raise HTTPException(status_code=400, detail='Region too small')
         row = _file_or_404(file_id)
@@ -5082,7 +5097,7 @@ def create_app(data_root: str) -> FastAPI:
         if not pairs:
             raise HTTPException(status_code=400, detail='Region too small or out of bounds')
         tag = body_index.model_tag()
-        embs = body_index.embed_crops(_get_body_embedder(), [crop for _, crop in pairs])
+        embs = _embed_body_crops([crop for _, crop in pairs])
         used_bbox = pairs[0][0]
         emb_bytes = embs[0].astype('float32').tobytes()
         body_id = db.add_manual_body(file_id, used_bbox, emb_bytes, tag)
@@ -5106,6 +5121,8 @@ def create_app(data_root: str) -> FastAPI:
         if len(body.bbox) != 4:
             raise HTTPException(status_code=400, detail='bbox must be [x1, y1, x2, y2]')
         x1, y1, x2, y2 = body.bbox
+        if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+            raise HTTPException(status_code=400, detail='bbox must be finite numbers')
         if x2 <= x1 or y2 <= y1 or (x2 - x1) < 20 or (y2 - y1) < 20:
             raise HTTPException(status_code=400, detail='Region too small')
         row = _file_or_404(file_id)
@@ -5115,7 +5132,7 @@ def create_app(data_root: str) -> FastAPI:
         pairs = body_index.crop_bodies(abs_path, [[int(x1), int(y1), int(x2), int(y2)]])
         if not pairs:
             raise HTTPException(status_code=400, detail='Region too small or out of bounds')
-        embs = body_index.embed_crops(_get_body_embedder(), [crop for _, crop in pairs])
+        embs = _embed_body_crops([crop for _, crop in pairs])
         # _body_search reads query_row[2] as the embedding bytes; id/file_id unused here.
         query_row = (None, file_id, embs[0].astype('float32').tobytes())
         found = _body_search(query_row, exclude_file_id=file_id, limit=_search_pool(limit, body.base_filter))
