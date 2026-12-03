@@ -23,6 +23,27 @@
    the "(N)" count on load and keeps it live as descriptors change. #}
 {% macro steering_button(kind, entity_key, label=None) %}<button type="button" class="steering-open-btn btn-similar" data-kind="{{ kind }}" data-entity-key="{{ entity_key }}" data-label="{{ label or entity_key }}" title="Positive / negative text descriptors that steer the suggestions">Steering</button>{% endmacro %}
 
+{# Read-only steering summary shown right under a detail page's title: green chips
+   for positive descriptors, red for negative, plus the Steering (N) button that
+   opens the editing modal. app.js fills the chips from /api/prompts/{kind}/{key} and
+   re-renders them live whenever the modal changes anything. Reusable for any kind
+   registered in web.py's ENTITY_PROMPT_KINDS. #}
+{% macro steering_summary(kind, entity_key, label=None) %}<div class="steering-summary" data-kind="{{ kind }}" data-entity-key="{{ entity_key }}"><div class="steering-chips" aria-label="Steering descriptors"></div>{{ steering_button(kind, entity_key, label) }}</div>{% endmacro %}
+
+{# Temporary (session-only) swipe filters: a throwaway positive and/or negative phrase
+   sent with the suggestions request (temp_pos / temp_neg), never stored. A "not " or
+   "-" prefix in the first box makes it negative. Pages read window.tempSteeringQuery()
+   in their fetchMoreUrl and listen for the 'tempsteering:change' document event to
+   reset their stack. "Save as steering prompt" promotes it via /api/prompts. #}
+{% macro temp_steering(kind, entity_key, label=None) %}<form class="temp-steering" data-kind="{{ kind }}" data-entity-key="{{ entity_key }}" data-label="{{ label or entity_key }}" autocomplete="off">
+  <span class="temp-steering-badge" hidden>temporary</span>
+  <input type="text" class="temp-steering-pos" aria-label="Temporary positive phrase (prefix with not or - for negative)" placeholder="Temp filter: a red car  /  not a toy">
+  <input type="text" class="temp-steering-neg" aria-label="Temporary negative phrase" placeholder="Temp not: ...">
+  <button type="submit" class="btn-similar">Apply</button>
+  <button type="button" class="btn-similar temp-steering-save" hidden title="Store as a persistent steering descriptor">Save as steering prompt</button>
+  <button type="button" class="btn-similar temp-steering-clear" hidden>Clear</button>
+</form>{% endmacro %}
+
 {% macro card_chips(f) %}
 {% if f.tags or f.categories or f.sets or f.people %}
 <div class="card-tags">

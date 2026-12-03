@@ -2651,3 +2651,17 @@ a.stat-tile .sub { text-decoration: none; }
 .steering-add { display: flex; gap: 6px; flex: 1; }
 .steering-input { flex: 1; min-width: 0; padding: 8px; font-size: 16px; }
 @media (max-width: 600px) { .steering-sections { grid-template-columns: 1fr; } .steering-box { max-height: 100vh; } }
+
+/* Steering summary (read-only chips under a detail page title) */
+.steering-summary { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px 0 16px; }
+.steering-chips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; flex: 1 1 280px; }
+.steering-chip { display: inline-block; max-width: 100%; box-sizing: border-box; padding: 4px 12px; border-radius: 999px; border: 1px solid; font-size: 0.95em; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.steering-chip-pos { background: rgba(34,197,94,0.16); border-color: #22c55e; color: #86efac; }
+.steering-chip-neg { background: rgba(239,68,68,0.16); border-color: #ef4444; color: #fca5a5; }
+.steering-chip-more { background: none; border-color: var(--accent); color: inherit; cursor: pointer; }
+@media (max-width: 600px) { .steering-chip { max-width: 72vw; font-size: 0.85em; } }
+/* Temporary swipe filters */
+.temp-steering { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0 12px; }
+.temp-steering input[type=text] { flex: 1 1 160px; min-width: 0; }
+.temp-steering-badge { background: #f59e0b; color: #000; border-radius: 4px; padding: 2px 8px; font-size: 0.75em; font-weight: 700; text-transform: uppercase; }
+.temp-steering [hidden] { display: none; }

@@ -182,6 +182,53 @@ def test_set_suggestions_use_stored_prompts_even_when_empty(env):
     assert names and names[0] == 'near', names
 
 
+def _names(ids, cards, key='file_id'):
+    rev = {v[0]: k for k, v in ids.items()}
+    return [rev[c[key]] for c in cards if c[key] in rev]
+
+
+def test_temp_positive_steers_tag_and_is_not_persisted(env):
+    app, db, manual, ids, client = env
+    r = client.post('/api/tags/car/suggestions/next?count=10&temp_pos=anchor-negative', json={'exclude': []})
+    assert r.status_code == 200, r.text
+    assert _names(ids, r.json()['cards'])[0] == 'far'
+    assert manual.list_entity_prompts('tag', 'car') == []
+    # Without the temp param a cold tag has no centroid at all.
+    assert client.post('/api/tags/car/suggestions/next?count=10', json={'exclude': []}).json()['cards'] == []
+
+
+def test_temp_negative_via_prefix_and_param(env):
+    app, db, manual, ids, client = env
+    client.post('/api/prompts/tag/car', json={'prompt': 'anchor-positive', 'polarity': 'positive'})
+
+    def far_score(qs=''):
+        r = client.post(f'/api/tags/car/suggestions/next?count=10{qs}', json={'exclude': []})
+        rev = {v[0]: k for k, v in ids.items()}
+        return {rev[c['file_id']]: c['score'] for c in r.json()['cards']}['far']
+    base = far_score()
+    # 'not ' / '-' prefix in temp_pos, or the separate temp_neg, all push 'far' down.
+    for qs in ('&temp_pos=not+anchor-negative', '&temp_pos=-anchor-negative', '&temp_neg=anchor-negative'):
+        assert far_score(qs) < base, qs
+    assert len(manual.list_entity_prompts('tag', 'car')) == 1
+
+
+def test_temp_prompts_on_category_and_set(env):
+    app, db, manual, ids, client = env
+    cat = manual.create_category('Vehicles')
+    r = client.post(f'/api/categories/{cat}/suggestions/next?count=10&temp_pos=anchor-positive', json={'exclude': []})
+    assert _names(ids, r.json()['cards'])[0] == 'near'
+    sid = manual.create_set('Empty', 'studio')
+    r = client.post(f'/api/sets/{sid}/similar-files?limit=500&temp_pos=anchor-positive', json={'exclude': []})
+    assert _names(ids, r.json()['cards'], 'id')[0] == 'near'
+    assert manual.list_entity_prompts('category', cat) == [] and manual.list_entity_prompts('set', sid) == []
+
+
+def test_temp_prompts_ignored_for_dino(env):
+    app, db, manual, ids, client = env
+    r = client.post('/api/categories/1/suggestions/next?model=dino&temp_pos=x', json={'exclude': []})
+    assert r.status_code in (200, 404)
+
+
 def test_entity_prompts_wired_before_photo_only_early_return():
     """app.js's one big init IIFE has a top-level `if (!fileId) return;` that every
     non-photo page (search/category/set) hits. The steering-prompt init must come
@@ -214,9 +261,12 @@ def test_steering_button_wired_on_detail_pages():
         return open(os.path.join(t, n), encoding='utf-8').read()
     macros = read('_macros.html')
     assert 'macro steering_button(' in macros and 'macro entity_prompts(' not in macros
-    assert "steering_button('tag'" in read('search.html')
-    assert "steering_button('category'" in read('category_detail.html')
-    assert "steering_button('set'" in read('set_detail.html')
+    assert "steering_summary('tag'" in read('search.html')
+    assert "steering_summary('category'" in read('category_detail.html')
+    assert "steering_summary('set'" in read('set_detail.html')
+    assert 'macro steering_summary(' in macros and 'macro temp_steering(' in macros
+    for n in ('search.html', 'category_detail.html', 'set_detail.html'):
+        assert 'temp_steering(' in read(n) and 'tempSteeringQuery' in read(n)
     js = open(os.path.join(os.path.dirname(web.__file__), 'static', 'app.js'), encoding='utf-8').read()
     assert 'window.openSteeringModal' in js
 

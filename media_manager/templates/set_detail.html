@@ -21,6 +21,7 @@
   <span class="sub">also known as {{ set.aliases | join(', ') }}</span>
   {% endif %}
   <a href="/sets" class="sub">← Back to sets</a>
+  {{ macros.steering_summary('set', set.id, set.name) }}
 </div>
 
 <div class="section-title" style="margin-bottom:10px;display:flex;align-items:center;gap:10px;">
@@ -125,6 +126,7 @@
   <span id="set-buffer-size-value">10</span>
   are found
 </label>
+{{ macros.temp_steering('set', set.id, set.name) }}
 <div style="display:flex;gap:32px;align-items:flex-start;flex-wrap:wrap;">
   <div class="swipe-page" id="set-swipe-page" style="flex:1;min-width:300px;">
     <div class="swipe-stack-wrap" id="set-swipe-stack"></div>
@@ -132,10 +134,10 @@
   </div>
 </div>
 {% endif %}
-{# Rendered unconditionally (not gated on {% if files %} above) -- an empty,
-   brand-new set is exactly the case a steering prompt helps most: it can
-   rank suggestions before it has a single member yet. #}
-<div style="margin:16px 0;">{{ macros.steering_button('set', set.id, set.name) }}</div>
+{# The steering summary under the title is rendered unconditionally (not gated on
+   {% if files %}) -- an empty, brand-new set is exactly the case a steering prompt
+   helps most: it can rank suggestions before it has a single member yet. #}
+
 {% endblock %}
 
 {% block scripts %}
@@ -783,7 +785,8 @@
       '&avoid_existing=' + String(!avoidToggle || avoidToggle.checked) +
       '&honor_negatives=' + String(!!honorNegativesToggle && honorNegativesToggle.checked) +
       '&exclude_non_matching_faces=' + String(!!excludeNonMatchingFacesToggle && excludeNonMatchingFacesToggle.checked) +
-      '&model=' + encodeURIComponent(currentModel);
+      '&model=' + encodeURIComponent(currentModel) +
+      (window.tempSteeringQuery ? window.tempSteeringQuery() : '');
   }
 
   function launchStack(initialCards) {
@@ -869,6 +872,8 @@
       const el = document.getElementById(id);
       if (el) el.addEventListener('change', function() { fetchAndLaunch(); });
     });
+
+  document.addEventListener('tempsteering:change', function() { fetchAndLaunch(); });
 
   // Changing the model resets the swipe buffer: refetch from scratch and relaunch
   // the stack so no card ranked by the previous model lingers.

@@ -11,6 +11,7 @@
     <button type="button" id="category-delete-btn" class="heart-btn-inline" title="Delete category">🗑️</button>
   </h1>
   <a href="/categories" class="sub">← Back to categories</a>
+  {{ macros.steering_summary('category', category.id, category.name) }}
 </div>
 
 <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:20px;">
@@ -54,7 +55,7 @@
     <button type="button" class="swipe-btn swipe-btn-confirm" id="category-swipe-confirm-btn" title="Belongs in this category (↑)">✓</button>
   </div>
   <div class="swipe-hint">Swipe up to confirm, down to reject, left if not sure (or use ↑ / ↓ / ←)</div>
-  <div style="margin:16px 0;">{{ macros.steering_button('category', category.id, category.name) }}</div>
+  {{ macros.temp_steering('category', category.id, category.name) }}
 </div>
 {% endblock %}
 
@@ -149,7 +150,7 @@
     initialCards: [],
     onTopCardChange: (card) => armAutoApprove(card),
     fetchMoreUrl: (excludeSet, biasKey, biasAction, need) =>
-      `/api/categories/${categoryId}/suggestions/next?count=${need || 10}`,
+      `/api/categories/${categoryId}/suggestions/next?count=${need || 10}${window.tempSteeringQuery ? window.tempSteeringQuery() : ''}`,
     renderCard: (card) => ({
       imageUrl: `/thumb/${card.file_id}`,
       questionHtml: `Does this belong in <strong>${escapeHtml(categoryName)}</strong>?`,
@@ -172,6 +173,8 @@
     emptyStateHtml: 'No more suggestions for this category right now.<br>'
       + 'Assign a few more example files above, or come back after indexing more photos.',
   });
+
+  document.addEventListener('tempsteering:change', function() { stack.reset(); });
 
   if (catAutoToggle) {
     catAutoToggle.addEventListener('change', function() {

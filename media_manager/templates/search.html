@@ -13,6 +13,7 @@
   {% elif tag %}
   <h1>Tag: {{ tag }}</h1>
   <span class="sub">{{ files | length }} file(s)</span>
+  {{ macros.steering_summary('tag', tag) }}
   <div style="display:flex;gap:8px;margin-top:6px;">
     {{ macros.classifier_button(siglip_btn) }}
     {{ macros.classifier_button(dino_btn) }}
@@ -69,7 +70,7 @@
               {% if not (dino_status and dino_status.status == 'done') %}disabled title="{{ 'Retrain the DINOv2 model for this tag (embedding model changed)' if dino_status and dino_status.status == 'needs_retrain' else 'Train a DINOv2 model for this tag first' }}"{% endif %}>▶ Review with DINOv2</button>
     </div>
     <div class="swipe-stack-wrap" id="tag-swipe-stack" style="display:none;"></div>
-    <div style="margin:16px 0;">{{ macros.steering_button('tag', tag) }}</div>
+    {{ macros.temp_steering('tag', tag) }}
   </div>
 
   {% if all_tags %}
@@ -274,7 +275,8 @@ document.querySelectorAll('.tag-cancel-btn').forEach(function(btn) {
           params.set('bias_file_id', biasKey);
           params.set('bias', biasAction);
         }
-        return '/api/tags/' + encodeURIComponent(tagLabel) + '/suggestions/next?' + params.toString();
+        return '/api/tags/' + encodeURIComponent(tagLabel) + '/suggestions/next?' + params.toString() +
+          (window.tempSteeringQuery ? window.tempSteeringQuery() : '');
       },
       renderCard: function(card) {
         return {
@@ -321,8 +323,10 @@ document.querySelectorAll('.tag-cancel-btn').forEach(function(btn) {
   function startReview(mode) {
     if (chooser) chooser.style.display = 'none';
     if (stackWrap) stackWrap.style.display = '';
-    window.initSwipeStack(buildConfig(mode));
+    tagStack = window.initSwipeStack(buildConfig(mode));
   }
+  let tagStack = null;
+  document.addEventListener('tempsteering:change', function() { if (tagStack && tagStack.reset) tagStack.reset(); });
 
   const defaultBtn = document.getElementById('tag-review-default-btn');
   const yoloBtn = document.getElementById('tag-review-yolo-btn');

@@ -8530,7 +8530,26 @@ def create_app(data_root: str) -> FastAPI:
             raise HTTPException(status_code=400,
                                 detail=f'Unknown kind {kind!r}; expected one of {ENTITY_PROMPT_KINDS}')
 
-    def _prompt_embeddings(kind, entity_key, model):
+    def _temp_prompt_texts(temp_pos, temp_neg):
+        """Normalise the optional TEMPORARY (never persisted) steering phrases a swipe
+        request may carry: `temp_pos` / `temp_neg` strings. A phrase in temp_pos that
+        starts with 'not ' or '-' is negative (so one typed box works); empty -> None."""
+        pos, neg = [], []
+        for raw, default_neg in ((temp_pos, False), (temp_neg, True)):
+            t = (raw or '').strip()
+            if not t:
+                continue
+            is_neg = default_neg
+            low = t.lower()
+            if low.startswith('not '):
+                is_neg, t = True, t[4:].strip()
+            elif t.startswith('-'):
+                is_neg, t = True, t[1:].strip()
+            if t:
+                (neg if is_neg else pos).append(t[:500])
+        return pos, neg
+
+    def _prompt_embeddings(kind, entity_key, model, temp_pos=None, temp_neg=None):
         """([positive embedding bytes...], [negative embedding bytes...]) for this
         entity's stored steering prompts, SigLIP 2 text-embedded. Always ([], [])
         for model != 'siglip' (DINOv2 has no text encoder) or when nothing is
@@ -8539,7 +8558,11 @@ def create_app(data_root: str) -> FastAPI:
         _text_search's own fresh-embed-per-request approach."""
         if model != 'siglip':
             return [], []
-        prompts = manual.list_entity_prompts(kind, entity_key)
+        prompts = list(manual.list_entity_prompts(kind, entity_key))
+        # Session-only phrases (see _temp_prompt_texts) steer exactly like stored ones.
+        tpos, tneg = _temp_prompt_texts(temp_pos, temp_neg)
+        prompts += [{'prompt': t, 'polarity': 'positive'} for t in tpos]
+        prompts += [{'prompt': t, 'polarity': 'negative'} for t in tneg]
         if not prompts:
             return [], []
         embedder = _get_siglip_embedder()
@@ -8584,7 +8607,8 @@ def create_app(data_root: str) -> FastAPI:
             raise HTTPException(status_code=404, detail='Prompt not found')
         return {'ok': True}
 
-    def _next_tag_suggestions(label, count, exclude_ids, bias_file_id=None, bias=None, model=TAG_DEFAULT_SPACE):
+    def _next_tag_suggestions(label, count, exclude_ids, bias_file_id=None, bias=None, model=TAG_DEFAULT_SPACE,
+                              temp_pos=None, temp_neg=None):
         """Rank not-yet-decided files against the Rocchio-adjusted centroid of files
         already positively tagged `label`, pulled AWAY from the mean direction of files
         explicitly rejected for this label (whole-image negative rows), in embedding
@@ -8624,7 +8648,7 @@ def create_app(data_root: str) -> FastAPI:
                               if pol == 'negative']
         rejected_ids = [r['id'] for r in db.get_files_by_checksums(rejected_checksums)]
         rejected_embeddings = [e for _fid, e in _tag_space_member_embeddings(model, rejected_ids)]
-        pos_prompts, neg_prompts = _prompt_embeddings('tag', label, model)
+        pos_prompts, neg_prompts = _prompt_embeddings('tag', label, model, temp_pos, temp_neg)
         centroid = adjusted_centroid(member_embeddings + pos_prompts, rejected_embeddings + neg_prompts)
         if centroid is None:
             return []
@@ -8647,10 +8671,12 @@ def create_app(data_root: str) -> FastAPI:
 
     @app.post('/api/tags/{label}/suggestions/next')
     def api_next_tag_suggestions(label: str, body: SwipeExcludeBody, count: int = 10,
-                                  bias_file_id: str = '', bias: str = '', model: str = TAG_DEFAULT_SPACE):
+                                  bias_file_id: str = '', bias: str = '', model: str = TAG_DEFAULT_SPACE,
+                                  temp_pos: str = '', temp_neg: str = ''):
         exclude_ids = {int(x) for x in body.exclude if x.isdigit()}
         bias_id = int(bias_file_id) if bias_file_id.strip().isdigit() else None
-        cards = _next_tag_suggestions(label, count, exclude_ids, bias_id, bias or None, model=model)
+        cards = _next_tag_suggestions(label, count, exclude_ids, bias_id, bias or None, model=model,
+                                      temp_pos=temp_pos, temp_neg=temp_neg)
         return {'cards': cards}
 
     # ------------------------------------------------------------------
@@ -9487,7 +9513,8 @@ def create_app(data_root: str) -> FastAPI:
 
     def _find_similar_files_for_set(set_id, threshold, limit=12, offset=0, exclude_ids=None, avoid_existing=True,
                                      honor_negatives=True, exclude_non_matching_faces=True,
-                                     model='siglip', info=None, include_ai=None):
+                                     model='siglip', info=None, include_ai=None,
+                                     temp_pos=None, temp_neg=None):
         """Images not yet in the set whose embedding is close to the set's
         centroid (mean of its members' embeddings) — "images that might belong
         here". `offset` skips that many already-threshold-passing candidates
@@ -9556,7 +9583,7 @@ def create_app(data_root: str) -> FastAPI:
         # member photo -- lets a brand-new, still-empty set rank sensibly from a
         # saved prompt alone. Applied regardless of honor_negatives: that toggle is
         # specifically about per-PHOTO rejection feedback, not this persisted config.
-        pos_prompts, neg_prompts = _prompt_embeddings('set', set_id, model)
+        pos_prompts, neg_prompts = _prompt_embeddings('set', set_id, model, temp_pos, temp_neg)
         if honor_negatives and excluded_checksum_set:
             excluded_ids = [r['id'] for r in db.get_files_by_checksums(list(excluded_checksum_set))]
             excluded_embeddings = _set_member_embeddings(model, excluded_ids)
@@ -10290,7 +10317,8 @@ def create_app(data_root: str) -> FastAPI:
     def api_similar_files_for_set(set_id: int, body: SwipeExcludeBody, threshold: float = SET_SUGGEST_THRESHOLD,
                                    limit: int = 12, offset: int = 0, avoid_existing: bool = True,
                                    honor_negatives: bool = True, exclude_non_matching_faces: bool = True,
-                                   model: str = 'siglip', include_ai: Optional[bool] = None):
+                                   model: str = 'siglip', include_ai: Optional[bool] = None,
+                                   temp_pos: str = '', temp_neg: str = ''):
         if manual.get_set(set_id) is None:
             raise HTTPException(status_code=404, detail='Set not found')
         _check_suggest_model(model)
@@ -10301,7 +10329,8 @@ def create_app(data_root: str) -> FastAPI:
         results = _find_similar_files_for_set(set_id, threshold, limit=limit, offset=offset, exclude_ids=exclude_ids,
                                                 avoid_existing=avoid_existing, honor_negatives=honor_negatives,
                                                 exclude_non_matching_faces=exclude_non_matching_faces,
-                                                model=model, info=info, include_ai=include_ai)
+                                                model=model, info=info, include_ai=include_ai,
+                                                temp_pos=temp_pos, temp_neg=temp_neg)
         # 'cards' is the same list under the key swipe-core.js's fetchMoreUrl
         # response contract expects; 'results' stays for the pre-existing grid
         # (offset-based load-more + threshold-expand) callers, unchanged.
@@ -10668,7 +10697,8 @@ def create_app(data_root: str) -> FastAPI:
         manual.remove_category_exclusion(row['checksum'], category_id)
         return {'ok': True}
 
-    def _next_category_suggestions(category_id, count, exclude_refs, model='siglip'):
+    def _next_category_suggestions(category_id, count, exclude_refs, model='siglip',
+                                   temp_pos=None, temp_neg=None):
         """Rank currently-unresolved-or-differently-resolved files against this ONE
         category's centroid, interactive/one-at-a-time instead of batch-write. Returns up
         to `count` dicts, best score first: [{'ref': str, 'file_id': int, 'score': float}, ...].
@@ -10707,7 +10737,7 @@ def create_app(data_root: str) -> FastAPI:
         rejected_for_this = manual.get_excluded_checksums_for_category(category_id)
         # This category's stored steering prompts (see _prompt_embeddings), folded
         # in the same way as a confirmed/rejected example photo.
-        pos_prompts, neg_prompts = _prompt_embeddings('category', category_id, model)
+        pos_prompts, neg_prompts = _prompt_embeddings('category', category_id, model, temp_pos, temp_neg)
         if rejected_for_this:
             rej_ids = [r['id'] for r in db.get_files_by_checksums(list(rejected_for_this))]
             rej_embeddings = _set_member_embeddings(model, rej_ids)
@@ -10752,11 +10782,12 @@ def create_app(data_root: str) -> FastAPI:
 
     @app.post('/api/categories/{category_id}/suggestions/next')
     def api_next_category_suggestions(category_id: int, body: SwipeExcludeBody, count: int = 10,
-                                      model: str = 'siglip'):
+                                      model: str = 'siglip', temp_pos: str = '', temp_neg: str = ''):
         if manual.get_category(category_id) is None:
             raise HTTPException(status_code=404, detail='Category not found')
         exclude_refs = set(body.exclude)
-        cards = _next_category_suggestions(category_id, count, exclude_refs, model=model)
+        cards = _next_category_suggestions(category_id, count, exclude_refs, model=model,
+                                             temp_pos=temp_pos, temp_neg=temp_neg)
         return {'cards': cards}
 
     # ------------------------------------------------------------------

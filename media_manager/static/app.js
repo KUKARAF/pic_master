@@ -2691,6 +2691,41 @@
       }
     });
   }
+  // Read-only chip summary (macros.steering_summary): green = positive, red = negative.
+  var steeringSummaries = [];
+  var SUMMARY_MAX = 6;
+  function renderSteeringSummary(box, prompts, expanded) {
+    var wrap = box.querySelector('.steering-chips');
+    wrap.innerHTML = '';
+    var sorted = prompts.filter(function (p) { return p.polarity === 'positive'; })
+      .concat(prompts.filter(function (p) { return p.polarity !== 'positive'; }));
+    if (!sorted.length) {
+      var none = document.createElement('span');
+      none.className = 'sub'; none.textContent = 'No steering descriptors yet';
+      wrap.appendChild(none);
+      return;
+    }
+    sorted.slice(0, expanded ? sorted.length : SUMMARY_MAX).forEach(function (p) {
+      var chip = document.createElement('span');
+      var pos = p.polarity === 'positive';
+      chip.className = 'steering-chip ' + (pos ? 'steering-chip-pos' : 'steering-chip-neg');
+      chip.textContent = (pos ? '+ ' : '− ') + p.prompt;
+      chip.title = (pos ? 'Positive: ' : 'Negative: ') + p.prompt;
+      wrap.appendChild(chip);
+    });
+    if (!expanded && sorted.length > SUMMARY_MAX) {
+      var more = document.createElement('button');
+      more.type = 'button'; more.className = 'steering-chip steering-chip-more';
+      more.textContent = '+' + (sorted.length - SUMMARY_MAX) + ' more';
+      more.addEventListener('click', function () { renderSteeringSummary(box, prompts, true); });
+      wrap.appendChild(more);
+    }
+  }
+  function refreshSteeringSummaries(kind, key, prompts) {
+    steeringSummaries.forEach(function (box) {
+      if (box.dataset.kind === kind && box.dataset.entityKey === String(key)) renderSteeringSummary(box, prompts);
+    });
+  }
   function openSteeringModal(kind, entityKey, label) {
     var base = steeringBase(kind, entityKey);
     var prev = document.activeElement;
@@ -2821,6 +2856,7 @@
         }
       });
       setSteeringCount(kind, entityKey, prompts.length);
+      refreshSteeringSummaries(kind, entityKey, prompts);
     }
 
     overlay.addEventListener('mousedown', function (e) { if (e.target === overlay) close(); });
@@ -2846,6 +2882,78 @@
       .then(function (r) { return r.json(); })
       .then(function (rows) { setSteeringCount(btn.dataset.kind, btn.dataset.entityKey, rows.length); })
       .catch(function () {});
+  });
+
+  steeringSummaries = Array.prototype.slice.call(document.querySelectorAll('.steering-summary'));
+  steeringSummaries.forEach(function (box) {
+    fetch(steeringBase(box.dataset.kind, box.dataset.entityKey))
+      .then(function (r) { return r.json(); })
+      .then(function (rows) { renderSteeringSummary(box, rows); })
+      .catch(function () {});
+  });
+
+  // Temporary swipe filters (macros.temp_steering): session-only phrases that ride
+  // along on the suggestions request as temp_pos / temp_neg. Never persisted unless
+  // the user clicks "Save as steering prompt".
+  var tempState = { pos: '', neg: '' };
+  window.tempSteeringQuery = function () {
+    var q = '';
+    if (tempState.pos) q += '&temp_pos=' + encodeURIComponent(tempState.pos);
+    if (tempState.neg) q += '&temp_neg=' + encodeURIComponent(tempState.neg);
+    return q;
+  };
+  // Split a typed phrase into {text, polarity}; "not " / "-" prefix means negative.
+  function parseTempPhrase(raw, defaultPolarity) {
+    var t = (raw || '').trim();
+    if (/^not\s/i.test(t)) return { text: t.slice(4).trim(), polarity: 'negative' };
+    if (t.charAt(0) === '-') return { text: t.slice(1).trim(), polarity: 'negative' };
+    return { text: t, polarity: defaultPolarity };
+  }
+  document.querySelectorAll('form.temp-steering').forEach(function (form) {
+    var posIn = form.querySelector('.temp-steering-pos');
+    var negIn = form.querySelector('.temp-steering-neg');
+    var badge = form.querySelector('.temp-steering-badge');
+    var saveBtn = form.querySelector('.temp-steering-save');
+    var clearBtn = form.querySelector('.temp-steering-clear');
+    function sync(notify) {
+      var on = !!(tempState.pos || tempState.neg);
+      badge.hidden = !on; saveBtn.hidden = !on; clearBtn.hidden = !on;
+      if (notify) document.dispatchEvent(new CustomEvent('tempsteering:change'));
+    }
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      tempState = { pos: posIn.value.trim(), neg: negIn.value.trim() };
+      sync(true);
+    });
+    ['keydown', 'keyup'].forEach(function (ev) {   // typing must not trigger swipe shortcuts
+      form.addEventListener(ev, function (e) { e.stopPropagation(); });
+    });
+    clearBtn.addEventListener('click', function () {
+      posIn.value = ''; negIn.value = '';
+      tempState = { pos: '', neg: '' };
+      sync(true);
+    });
+    saveBtn.addEventListener('click', function () {
+      var items = [parseTempPhrase(tempState.pos, 'positive'), parseTempPhrase(tempState.neg, 'negative')]
+        .filter(function (i) { return i.text; });
+      var base = steeringBase(form.dataset.kind, form.dataset.entityKey);
+      Promise.all(items.map(function (i) {
+        return fetch(base, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: i.text, polarity: i.polarity }) })
+          .then(function (r) { if (!r.ok) throw new Error('Save failed'); return r.json(); });
+      })).then(function () {
+        posIn.value = ''; negIn.value = '';
+        tempState = { pos: '', neg: '' };
+        sync(false);
+        return fetch(base).then(function (r) { return r.json(); }).then(function (rows) {
+          setSteeringCount(form.dataset.kind, form.dataset.entityKey, rows.length);
+          refreshSteeringSummaries(form.dataset.kind, form.dataset.entityKey, rows);
+        });
+      }).then(function () {
+        showToast('Saved as steering prompt', 'success');
+        document.dispatchEvent(new CustomEvent('tempsteering:change'));
+      }).catch(function (err) { showToast(err.message, 'error'); });
+    });
   });
 
   const fileId = window.MEDIA_FILE_ID;
