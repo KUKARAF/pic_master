@@ -8,7 +8,8 @@
   A page must provide:
     1. {{ macros.swipe_controls('mypage') }} somewhere above the stack.
        prefix names the DOM ids: mypage-buffer-size-slider/-value,
-       mypage-auto-approve-toggle/-threshold/-note/-countdown.
+       mypage-auto-approve-toggle/-threshold/-note/-countdown,
+       mypage-skip-timeout-toggle/-label.
     2. In its script, AFTER app.js is loaded:
          const ctl = wireSwipeAutoControls({
            prefix: 'mypage',            // same as the macro
@@ -30,8 +31,11 @@
   load (only the threshold and buffer size persist, per `kind`); a visible 3s
   countdown with Cancel precedes every auto-approve; never fires while a text/number
   input, textarea or select is focused, when the card has no numeric score, when
-  isMember(card) is true, or after 50 consecutive auto-approvals (toggle is switched
-  off and the user must re-tick it).
+  isMember(card) is true, or after 50 consecutive auto-approvals (toggle and skip
+  are switched off and the user must re-tick them). The "Skip timeout" checkbox
+  ({prefix}-skip-timeout-toggle) is shown/enabled only while auto-approve is ticked,
+  is OFF on every load (not persisted), and when ticked approves the qualifying top
+  card at once with no countdown element rendered (same guards apply).
   Default thresholds: 0.65 on the tag, set and category pages.
   Grouped 'set' cards (card.kind === 'set', see group_sets_toggle below) are NEVER
   auto-approved: they write to every photo of the set, so they always wait for a
@@ -64,6 +68,10 @@
     <input type="number" id="{{ prefix }}-auto-approve-threshold" min="0" max="1" step="0.01" value="{{ '%.2f' % default_threshold }}"
            style="width:70px;"
            title="Suggestions whose own score is at/above this are approved automatically after a short countdown. Raise it if auto-approved matches turn out wrong.">
+  </label>
+  <label id="{{ prefix }}-skip-timeout-label" title="Approve matches instantly instead of after a 3 s countdown" style="display:none;align-items:center;gap:6px;flex-wrap:wrap;">
+    <input type="checkbox" id="{{ prefix }}-skip-timeout-toggle" disabled>
+    Skip timeout
   </label>
   <span id="{{ prefix }}-auto-approve-note" style="font-size:0.85em;">Off by default and resets on every page load. Writes data: approves exactly like a manual swipe-up, stops after 50 in a row.</span>
   <span id="{{ prefix }}-auto-approve-countdown" style="display:none;color:#b45309;font-weight:600;"></span>

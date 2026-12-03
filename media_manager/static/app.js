@@ -547,12 +547,23 @@
     const thr = $('auto-approve-threshold');
     const note = $('auto-approve-note');
     const cd = $('auto-approve-countdown');
+    // "Skip timeout": only meaningful while auto-approve is ON; approves the
+    // qualifying top card at once instead of after the 3 s countdown. Like the
+    // toggle itself it is never restored as ON (not persisted).
+    const skip = $('skip-timeout-toggle');
+    const skipLabel = $('skip-timeout-label');
     let timer = null, tick = null, streak = 0;
     if (thr) {
       const sv = parseFloat(lsGet(KEY_THR));
       thr.value = (isFinite(sv) && sv >= 0 && sv <= 1 ? sv : defaultThreshold).toFixed(2);
     }
     if (toggle) toggle.checked = false;
+    function syncSkip() {
+      const on = !!(toggle && toggle.checked);
+      if (skip) { skip.disabled = !on; if (!on) skip.checked = false; }
+      if (skipLabel) skipLabel.style.display = on ? 'flex' : 'none';
+    }
+    syncSkip();
 
     function cancel() {
       if (timer) { clearTimeout(timer); timer = null; }
@@ -569,6 +580,23 @@
       const t = (el.type || 'text').toLowerCase();
       return !(t === 'checkbox' || t === 'radio' || t === 'range' || t === 'button' || t === 'submit');
     }
+    // Re-validated right before every approve (countdown end or skip microtask).
+    function stillValid(card) {
+      const st = getStack();
+      if (!toggle.checked || !st || inputFocused()) return null;
+      if (st.getTopCard && st.getTopCard() !== card) return null;
+      return st;
+    }
+    function commit(st, card) {
+      streak++;
+      if (streak >= HARD_CAP) {
+        toggle.checked = false;
+        if (skip) skip.checked = false;
+        syncSkip();
+        if (note) note.textContent = 'Auto-approve paused after ' + HARD_CAP + ' in a row \u2014 review the results, then tick it again to continue.';
+      }
+      if (opts.approve) opts.approve(card); else st.decide('confirm');
+    }
     function arm(card) {
       cancel();
       if (!toggle || !toggle.checked || !card) return;
@@ -578,6 +606,15 @@
       const score = getScore(card);
       if (!isFinite(threshold) || typeof score !== 'number' || !isFinite(score) || score < threshold) return;
       if (isMember(card) || inputFocused()) return;
+      if (skip && skip.checked) {
+        // Skip timeout: no countdown, no Cancel element. Approve on a microtask so
+        // the stack has finished rendering before decide() mutates it.
+        Promise.resolve().then(function () {
+          const st = stillValid(card);
+          if (st && skip.checked) commit(st, card);
+        });
+        return;
+      }
       const end = Date.now() + COUNTDOWN_MS;
       function render() {
         if (!cd) return;
@@ -596,22 +633,19 @@
       }, 250);
       timer = setTimeout(function () {
         cancel();
-        const st = getStack();
-        // Re-validate: the user may have started typing or the top card changed.
-        if (!toggle.checked || !st || inputFocused()) return;
-        if (st.getTopCard && st.getTopCard() !== card) return;
-        streak++;
-        if (streak >= HARD_CAP) {
-          toggle.checked = false;
-          if (note) note.textContent = 'Auto-approve paused after ' + HARD_CAP + ' in a row \u2014 review the results, then tick it again to continue.';
-        }
-        if (opts.approve) opts.approve(card); else st.decide('confirm');
+        const st = stillValid(card);
+        if (st) commit(st, card);
       }, COUNTDOWN_MS);
     }
     if (toggle) toggle.addEventListener('change', function () {
       streak = 0;
+      syncSkip();
       const st = getStack();
       if (toggle.checked) arm(st && st.getTopCard ? st.getTopCard() : null); else cancel();
+    });
+    if (skip) skip.addEventListener('change', function () {
+      const st = getStack();
+      arm(st && st.getTopCard ? st.getTopCard() : null);
     });
     if (thr) thr.addEventListener('change', function () {
       lsSet(KEY_THR, thr.value);
