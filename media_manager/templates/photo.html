@@ -553,6 +553,12 @@
               title="Hybrid search — type a phrase to search by text, optionally blended with this photo's own look"
               aria-label="Find by text">🔍</button>
       <span class="split-div"></span>
+      <button type="button" class="split-seg find-filter-btn" id="find-filter-btn"
+              title="Filter — a persistent @person / #tag / category: / set: filter (prefix - to exclude) applied to every search button here. Does not search by itself."
+              aria-label="Filter" aria-expanded="false">
+        <svg viewBox="0 0 24 24" width="1.05em" height="1.05em" fill="currentColor" aria-hidden="true" style="vertical-align:-.15em;"><path d="M3 4h18l-7 8.5V20l-4-2v-5.5z"/></svg><span class="find-filter-dot" hidden></span>
+      </button>
+      <span class="split-div"></span>
       <button type="button" class="split-seg find-by-body-btn" data-file-id="{{ file.id }}"
               title="Find by body — match this person's build/outfit across your library"
               aria-label="Find by body">🧍</button>
@@ -590,6 +596,14 @@
       </label>
       <button type="submit" class="split-seg" style="padding:4px 8px;" title="Search">▶</button>
     </form>
+    <!-- Funnel filter: persistent (localStorage) unified-syntax filter sent as base_filter
+         with every search button's request. Typing/applying never runs a search. -->
+    <div id="find-filter-panel" class="find-text-panel find-filter-panel" style="display:none;">
+      <input type="text" id="find-filter-input" placeholder="-@john  #beach  category:x  set:&quot;a b&quot;"
+             spellcheck="false" autocomplete="off" autocapitalize="off"
+             title="@person  #tag  category:x  set:x  (prefix - or not to exclude). Applied to every search here.">
+      <button type="button" id="find-filter-clear" class="split-seg" style="padding:4px 8px;" title="Clear filter" aria-label="Clear filter">&#x2715;</button>
+    </div>
   </div>
 </div>
 {% endblock %}

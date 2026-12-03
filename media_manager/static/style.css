@@ -1545,6 +1545,16 @@ input[type="range"] { accent-color: var(--accent); }
   font-size: .85em;
 }
 .find-text-panel input[type="search"] { min-width: 180px; padding: 4px 6px; }
+.find-filter-panel input[type="text"] { min-width: 220px; padding: 4px 6px; }
+#find-by-text-form[style*="flex"] ~ #find-filter-panel { bottom: calc(100% + 56px); }
+.find-filter-btn { position: relative; }
+.find-filter-btn.is-active { color: var(--accent, #7fd18b); background: rgba(127, 209, 139, .18); }
+.find-filter-dot { position: absolute; top: 2px; right: 2px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent, #7fd18b); }
+.find-filter-dot[hidden] { display: none; }
+@media (max-width: 600px) {
+  .find-filter-panel { max-width: calc(100vw - 24px); }
+  .find-filter-panel input[type="text"] { min-width: 0; flex: 1 1 auto; width: 100%; font-size: 16px; }
+}
 .find-text-ignore-label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
 
 /* Corner pods — a glass trigger + a glass popover menu opened on hover and

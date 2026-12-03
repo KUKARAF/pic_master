@@ -4540,7 +4540,7 @@
     openMatchesAsQueue({
       el: searchRegionBtn,
       url: '/api/files/' + fileId + '/region-search',
-      fetchInit: { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bbox: bbox }) },
+      fetchInit: { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bbox: bbox, base_filter: photoBaseFilter() }) },
       label: 'Region matches',
       extractIds: function (data) { return (data.results || []).map(function (r) { return r.file_id; }); },
       onEmpty: function () { if (window.showToast) showToast('No matches found for that region.'); },
@@ -4568,7 +4568,7 @@
       el: searchPatternBtn,
       url: '/api/files/' + fileId + '/pattern-search',
       fetchInit: { method: 'POST', headers: { 'Content-Type': 'application/json' },
-                   body: JSON.stringify({ bbox: bbox, algo: patternAlgoSel ? patternAlgoSel.value : 'resnet' }) },
+                   body: JSON.stringify({ bbox: bbox, base_filter: photoBaseFilter(), algo: patternAlgoSel ? patternAlgoSel.value : 'resnet' }) },
       label: 'Pattern matches',
       extractIds: function (data) { return (data.results || []).map(function (r) { return r.file_id; }); },
       onEmpty: function () { if (window.showToast) showToast('No pattern matches — is the pattern index built? (/bulk)'); },
@@ -4580,6 +4580,52 @@
   if (window.location.hash === '#label-person' && labelPersonBtn) {
     labelPersonBtn.click();
   }
+
+  /* Funnel filter (photo view, find pill): a persistent filter in the unified query
+     syntax (@person #tag category:x set:x, `-`/not negates). It never runs a search by
+     itself; every search button below sends it as `base_filter` (photoBaseFilter()).
+     Stored in localStorage so it survives the jump to the next result photo. */
+  var FILTER_KEY = 'photoBaseFilter';
+  function photoBaseFilter() {
+    try { return (localStorage.getItem(FILTER_KEY) || '').trim(); } catch (e) { return ''; }
+  }
+  (function wireFunnelFilter() {
+    var btn = document.getElementById('find-filter-btn');
+    var panel = document.getElementById('find-filter-panel');
+    var input = document.getElementById('find-filter-input');
+    var clear = document.getElementById('find-filter-clear');
+    if (!btn || !panel || !input) return;
+    var dot = btn.querySelector('.find-filter-dot');
+    function refresh() {
+      var v = photoBaseFilter();
+      btn.classList.toggle('is-active', !!v);
+      if (dot) dot.hidden = !v;
+      btn.title = v ? 'Filter active: ' + v + ' (applied to every search here)'
+                    : 'Filter — a persistent @person / #tag / category: / set: filter applied to every search button here';
+    }
+    input.value = photoBaseFilter();
+    refresh();
+    btn.addEventListener('click', function () {
+      var open = panel.style.display !== 'none';
+      panel.style.display = open ? 'none' : 'flex';
+      btn.setAttribute('aria-expanded', open ? 'false' : 'true');
+      if (!open) input.focus();
+    });
+    input.addEventListener('input', function () {
+      try { localStorage.setItem(FILTER_KEY, input.value.trim()); } catch (e) {}
+      refresh();
+    });
+    input.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
+      e.stopPropagation();  // typing here must not trigger photo-page hotkeys
+    });
+    clear.addEventListener('click', function () {
+      input.value = '';
+      try { localStorage.removeItem(FILTER_KEY); } catch (e) {}
+      refresh();
+      input.focus();
+    });
+  })();
 
   /* "Open ranked matches as a browsable watch-queue" — the UX the face 🔎
      pioneered (Left/Right browse + Space grid) instead of a separate results
@@ -4665,7 +4711,7 @@
     function runDistanceSearch() {
       openMatchesAsQueue({
         el: findDistanceBtn,
-        url: '/api/files/' + distFileId + '/similar',
+        url: '/api/files/' + distFileId + '/similar' + (photoBaseFilter() ? '?base_filter=' + encodeURIComponent(photoBaseFilter()) : ''),
         label: 'Similar images',
         extractIds: function (data) { return (data.results || []).map(function (r) { return r.file_id; }); },
         onEmpty: function (data) {
@@ -4706,7 +4752,7 @@
         url: '/api/files/' + fileId + '/text-similarity-search',
         fetchInit: {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ query: q, ignore_photo: !!findTextIgnorePhoto.checked }),
+          body: JSON.stringify({ query: q, ignore_photo: !!findTextIgnorePhoto.checked, base_filter: photoBaseFilter() }),
         },
         label: 'Text search: ' + q,
         extractIds: function (data) { return (data.results || []).map(function (r) { return r.file_id; }); },
@@ -4725,7 +4771,7 @@
     openMatchesAsQueue({
       el: searchBodyBtn,
       url: '/api/files/' + fileId + '/body-search',
-      fetchInit: { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bbox: bbox }) },
+      fetchInit: { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bbox: bbox, base_filter: photoBaseFilter() }) },
       label: 'Similar people',
       extractIds: function (data) { return (data.results || []).map(function (r) { return r.id; }); },
       onEmpty: function () { if (window.showToast) showToast('No similar people found for that region — is the body index built? (/bulk)'); },

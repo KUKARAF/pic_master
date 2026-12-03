@@ -194,6 +194,7 @@ class ConfirmAboveThresholdBody(BaseModel):
 
 class ManualFaceBody(BaseModel):
     bbox: List[float]
+    base_filter: str = ''   # body-search only: unified-syntax filter
 
 class BodyLabelBody(BaseModel):
     bbox: List[float]
@@ -416,6 +417,7 @@ class SwipeExcludeBody(BaseModel):
 
 class RegionSearchBody(BaseModel):
     bbox: list[float]
+    base_filter: str = ''   # photo-view funnel: unified-syntax filter (search_query), see _apply_base_filter
 
 
 class PatternSearchBody(RegionSearchBody):
@@ -435,6 +437,7 @@ class TextSimilaritySearchBody(BaseModel):
     text search."""
     query: str
     ignore_photo: bool = False
+    base_filter: str = ''
 
 
 class UnifiedSearchBody(BaseModel):
@@ -4358,7 +4361,7 @@ def create_app(data_root: str) -> FastAPI:
         })
 
     @app.get('/api/files/{file_id}/similar')
-    def api_similar_files(file_id: int, limit: int = 50, model: str = 'siglip'):
+    def api_similar_files(file_id: int, limit: int = 50, model: str = 'siglip', base_filter: str = ''):
         """Whole-image similarity as JSON: file_ids ranked most-similar first (SigLIP 2 by
         default; ?model=dino for visual similarity).
         Lets the photo page's "distance" quick-action open the matches straight
@@ -4372,7 +4375,7 @@ def create_app(data_root: str) -> FastAPI:
                 'The CLIP model has been removed -- use model=siglip (SigLIP 2) or model=dino (DINOv2).'))
         if model not in ('siglip', 'dino'):
             raise HTTPException(status_code=400, detail=f'Unknown model {model!r}')
-        return _similar_in_space(model, file_id, limit)
+        return _similar_in_space(model, file_id, limit, base_filter)
 
     # Instance-level region search (region_index.py): DINOv2 windows + RootSIFT/MAGSAC.
     # Same offload shape as find-by-pattern — worker first, local fallback.
@@ -4495,11 +4498,11 @@ def create_app(data_root: str) -> FastAPI:
         fids, scores = np.concatenate(scored_fids), np.concatenate(scored)
         scores[fids == file_id] = -2.0   # never match the query photo itself
         fused, inliers = region_index.rerank(fids, scores, qp, qd, db.get_region_sift)
-        order = top_k_indices(fused, min(len(fused), max(1, limit) + 1))
+        order = top_k_indices(fused, min(len(fused), _search_pool(max(1, limit), body.base_filter) + 1))
         results = [{'file_id': int(fids[i]), 'score': round(float(fused[i]), 4),
                     'inliers': inliers.get(int(fids[i]), 0)}
                    for i in order if int(fids[i]) != file_id and scores[i] > -1.0]
-        return {'mode': 'instance', 'results': results[:limit]}
+        return {'mode': 'instance', 'results': _apply_base_filter(results, body.base_filter, limit)}
 
     # ------------------------------------------------------------------
     # Find-by-pattern: native-scale deep texture windows (see pattern_deep.py). The WORKER
@@ -4854,10 +4857,11 @@ def create_app(data_root: str) -> FastAPI:
             floor = -1.0
         if not len(fids):
             return {'mode': 'pattern', 'algo': algo, 'results': []}
-        order = [i for i in top_k_indices(scores, min(len(scores), max(1, limit) + 1))]
+        order = [i for i in top_k_indices(scores, min(len(scores), _search_pool(max(1, limit), body.base_filter) + 1))]
         results = [{'file_id': int(fids[i]), 'score': round(float(scores[i]), 4)}
                    for i in order if int(fids[i]) != file_id and scores[i] > floor]
-        return {'mode': 'pattern', 'algo': algo, 'results': results[:limit]}
+        return {'mode': 'pattern', 'algo': algo,
+                'results': _apply_base_filter(results, body.base_filter, limit)}
 
     # ------------------------------------------------------------------
     # Find-by-body: person re-ID by outfit/build (see body_index.py).
@@ -5138,7 +5142,8 @@ def create_app(data_root: str) -> FastAPI:
         embs = body_index.embed_crops(_get_body_embedder(), [crop for _, crop in pairs])
         # _body_search reads query_row[2] as the embedding bytes; id/file_id unused here.
         query_row = (None, file_id, embs[0].astype('float32').tobytes())
-        return {'results': _body_search(query_row, exclude_file_id=file_id, limit=limit)}
+        found = _body_search(query_row, exclude_file_id=file_id, limit=_search_pool(limit, body.base_filter))
+        return {'results': _apply_base_filter(found, body.base_filter, limit, key='id')}
 
     @app.get('/body-crop/{body_id}')
     def serve_body_crop(body_id: int):
@@ -6035,7 +6040,7 @@ def create_app(data_root: str) -> FastAPI:
                                            bias_id, bias or None)
         return {'cards': cards}
 
-    def _similar_in_space(space, file_id, limit):
+    def _similar_in_space(space, file_id, limit, base_filter=''):
         row = _file_or_404(file_id)
         file_ids, checksums, matrix = getattr(db, f'get_{space}_embeddings_matrix')()
         hits = np.flatnonzero(file_ids == file_id) if matrix.shape[0] else []
@@ -6056,7 +6061,9 @@ def create_app(data_root: str) -> FastAPI:
                 return {'results': [], 'cards': [], 'no_embedding': True,
                         'message': f'This photo has no {space} embedding yet. {NO_EMB_HINT}'}
         file_ids, checksums, scores = _score_space(space, query)
-        results = _rank_space_results(file_ids, checksums, scores, limit, exclude_ids=(file_id,))
+        results = _rank_space_results(file_ids, checksums, scores, _search_pool(limit, base_filter),
+                                      exclude_ids=(file_id,))
+        results = _apply_base_filter(results, base_filter, limit)
         return {'results': results, 'cards': _cards_for_results(results)}
 
     @app.get('/api/files/{file_id}/similar-dino')
@@ -6112,7 +6119,9 @@ def create_app(data_root: str) -> FastAPI:
         if scores.shape[0] == 0:
             return {'results': [], 'cards': [], 'no_embedding': True,
                     'message': f'No siglip embeddings exist yet. {NO_EMB_HINT}'}
-        results = _rank_space_results(file_ids, checksums, scores, limit, exclude_ids=(file_id,))
+        results = _rank_space_results(file_ids, checksums, scores, _search_pool(limit, body.base_filter),
+                                      exclude_ids=(file_id,))
+        results = _apply_base_filter(results, body.base_filter, limit)
         return {'results': results, 'cards': _cards_for_results(results),
                 'no_embedding': False, 'message': message}
 
@@ -6167,6 +6176,40 @@ def create_app(data_root: str) -> FastAPI:
                     if unres:
                         include = set()
         return include, exclude, resolved, unresolved
+
+    FILTERED_SEARCH_POOL = 500   # candidates ranked before a base_filter prunes them
+
+    def _search_pool(limit, base_filter):
+        """How many ranked candidates to fetch: when a base_filter will prune the list, rank
+        deep (so enough survive), else just `limit`."""
+        return max(limit, FILTERED_SEARCH_POOL) if (base_filter or '').strip() else limit
+
+    def _apply_base_filter(results, base_filter, limit, key='file_id'):
+        """Prune ranked `results` (dicts carrying a file id under `key`) with a unified-syntax
+        base_filter (@person, #tag, category:x, set:x, `-`/not negation; free text ignored,
+        same resolution as /api/search/unified), then cut to `limit`. No filters -> unchanged."""
+        from media_manager.search_query import parse_query  # hook-allow: lazy -- pure module
+        parsed = parse_query(base_filter or '')
+        if not parsed.has_filters():
+            return results[:limit]
+        set_map = _set_checksums_by_id()
+        maps = (_category_checksums_by_name(), _tag_checksums_by_label(), set_map,
+                _identity_checksums_by_name(set_map))
+        include, exclude, _res, _unres = _unified_filter(parsed, maps)
+        ids = [r[key] for r in results]
+        checksum_of = {}
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            q = ','.join('?' * len(chunk))
+            for fid, cs in db.conn.execute(f'SELECT id, checksum FROM files_with_path WHERE id IN ({q})', chunk):
+                checksum_of[fid] = cs
+        kept = []
+        for r in results:
+            cs = checksum_of.get(r[key])
+            if cs is None or cs in exclude or (include is not None and cs not in include):
+                continue
+            kept.append(r)
+        return kept[:limit]
 
     @app.post('/api/search/unified')
     def api_search_unified(body: UnifiedSearchBody):
