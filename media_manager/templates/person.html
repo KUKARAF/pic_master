@@ -94,7 +94,7 @@
       <option value="asc" data-added-label="Oldest first" data-age-label="Youngest first">Oldest first</option>
     </select>
     <label class="sub" style="display:inline-flex;align-items:center;gap:4px;" title="Hide photos that are in a set and show the set card instead">
-      <input type="checkbox" id="person-collapse-toggle"> Collapse to set
+      <input type="checkbox" id="person-collapse-toggle" checked> Group sets
     </label>
   </div>
 </div>
@@ -132,7 +132,7 @@
   var done = false;
   var sort = 'added';
   var order = 'desc';
-  var collapse = false;
+  var collapse = true; // 'Group sets' is ticked by default on every load
 
   function escapeHtml(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -154,7 +154,7 @@
     return '<span class="set-meta-line">' + inner + '</span>';
   }
 
-  // A collapsed set card (mixed into the grid when "Collapse to set" is on) —
+  // A collapsed set card (mixed into the grid when "Group sets" is on) —
   // links to the whole set; shows this person's slice count + the set roster.
   function setCardHtml(s) {
     var thumb = s.thumb_id != null
