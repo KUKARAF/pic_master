@@ -11831,7 +11831,10 @@ def create_app(data_root: str) -> FastAPI:
         # auto_orient=False: this is the explicit "embed it at THIS orientation"
         # path (manual rotate control, rotation retries); the orientation gate would
         # silently turn a deliberately rotated region back upright.
-        res = _get_face_detector().embed_bbox(region, [fx1, fy1, fx2, fy2], auto_orient=False)
+        try:
+            res = _get_face_detector().embed_bbox(region, [fx1, fy1, fx2, fy2], auto_orient=False)
+        except Exception:  # hook-allow: broad — a detector/worker hiccup must read as "no re-embed", not a 500 that blanks the list
+            return None, 0.0
         emb = res.get('embedding') if res else None
         if emb is None:
             return None, 0.0
@@ -11873,10 +11876,17 @@ def create_app(data_root: str) -> FastAPI:
         if not identities or matrix.size == 0 or matrix.shape[1] != query.shape[0]:
             return out
         reps = manual.get_identity_reference_faces()
+        # A face the user turned by hand is, almost by definition, one the detector
+        # embeds badly at the in-between orientations (sideways, upside-down, the
+        # unaligned last-resort resize), so its honest scores sit BELOW the usual
+        # list floor — and applying that floor emptied the list after one or two
+        # rotate presses. The re-rank is something the user is actively judging, so
+        # show the best matches whatever their score.
+        floor = -1.0 if rotate else CANDIDATE_FLOOR
         out['candidates'] = [
             {'name': name, 'score': score,
              'ref': None if reps.get(name) is None else 'manual:%d' % reps[name]}
-            for name, score in _rank_identities(manual.score_named_faces(query), identities, limit)
+            for name, score in _rank_identities(manual.score_named_faces(query), identities, limit, floor)
         ]
         return out
 
