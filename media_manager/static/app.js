@@ -3,6 +3,48 @@
 (function () {
   'use strict';
 
+  /* Purely visual: which terms of a unified-syntax query are recognized commands
+     (mirrors search_query.py). Returns [{label, cls, neg}] for @person, #tag,
+     category:/set:, age<N, gender=M/F; plain free text yields a ✨ chip. Never
+     validates against the library -- it only shows the typed term parsed as a command. */
+  var AGE_RE = /^age(<=|>=|!=|=|<|>|:)(\d+(?:\.\d+)?)(?:-(\d+(?:\.\d+)?))?$/i;
+  var GENDER_RE = /^gender(=|:|!=)(m|f|male|female)$/i;
+  var PREFIX_CLS = { category: 'palette-chip-category', cat: 'palette-chip-category', set: 'palette-chip-set',
+                     tag: 'palette-chip-tag', person: 'palette-chip-face', people: 'palette-chip-face' };
+  function recognizeTokens(text) {
+    var out = [], pending = false, free = [], freeNeg = false;
+    var re = /(-?)((?:[a-z]+:|[@#])?(?:"[^"]*"?|\S+))/gi, m;
+    function flushFree() {
+      if (free.length) out.push({ label: '✨ ' + free.join(' '), cls: 'palette-chip-semantic', neg: freeNeg });
+      free = [];
+    }
+    while ((m = re.exec(text || '')) !== null) {
+      var neg = m[1] === '-' || pending, tok = m[2];
+      if (!m[1] && tok.toLowerCase() === 'not') { pending = true; continue; }
+      pending = false;
+      var cls = null, label = tok.replace(/"/g, '');
+      var pm = /^([a-z]+):(.+)$/i.exec(tok);
+      if (tok[0] === '@' && tok.length > 1) { cls = 'palette-chip-face'; }
+      else if (tok[0] === '#' && tok.length > 1) { cls = 'palette-chip-tag'; }
+      else if (AGE_RE.test(tok) || GENDER_RE.test(tok)) { cls = 'palette-chip-age'; }
+      else if (pm && PREFIX_CLS[pm[1].toLowerCase()] && pm[2].replace(/"/g, '').trim()) { cls = PREFIX_CLS[pm[1].toLowerCase()]; }
+      if (cls) { flushFree(); out.push({ label: label, cls: cls, neg: neg }); }
+      else { if (!free.length) freeNeg = neg; else if (neg !== freeNeg) { flushFree(); freeNeg = neg; } free.push(label); }
+    }
+    flushFree();
+    return out;
+  }
+  function renderRecognized(container, text) {
+    container.innerHTML = '';
+    recognizeTokens(text).forEach(function (t) {
+      var el = document.createElement('span');
+      el.className = 'palette-chip ' + t.cls + (t.neg ? ' palette-chip-neg' : '');
+      el.textContent = (t.neg ? 'not ' : '') + t.label;
+      container.appendChild(el);
+    });
+  }
+
+
   /* ------------------------------------------------------------------ */
   /* Toasts — app-wide non-blocking notifications, replacing native      */
   /* showToast() for status/success/error messages. window.showToast is      */
@@ -2323,6 +2365,13 @@
         });
       });
       var parsed = interp.query || {};
+      (parsed.age_conds || []).forEach(function (c) {
+        var v = c[0] === 'range' ? c[1][0] + '–' + c[1][1] : c[0] + ' ' + c[1];
+        chip('age ' + v, 'palette-chip-age', !!c[2]);
+      });
+      (parsed.gender_conds || []).forEach(function (c) {
+        chip('gender ' + c[0], 'palette-chip-age', !!c[1]);
+      });
       if (parsed.semantic_positive) chip('✨ ' + parsed.semantic_positive, 'palette-chip-semantic', false);
       if (parsed.semantic_negative) chip('✨ ' + parsed.semantic_negative, 'palette-chip-semantic', true);
     }
@@ -2456,6 +2505,7 @@
     }
 
     input.addEventListener('input', function () {
+      renderRecognized(chipsEl, input.value);   // instant visual confirmation of recognized terms
       clearTimeout(debounceTimer);
       debounceTimer = setTimeout(function () { runSearch(false); }, 300);
     });
@@ -4427,6 +4477,7 @@
     labelPersonBtn.click();
   }
 
+
   /* Funnel filter (photo view, find pill): a persistent filter in the unified query
      syntax (@person #tag category:x set:x, `-`/not negates). It never runs a search by
      itself; every search button below sends it as `base_filter` (photoBaseFilter()).
@@ -4450,6 +4501,11 @@
                     : 'Filter — a persistent @person / #tag / category: / set: filter applied to every search button here';
     }
     input.value = photoBaseFilter();
+    var chipsRow = document.createElement('div');
+    chipsRow.className = 'palette-chips find-filter-chips';
+    panel.appendChild(chipsRow);
+    function paintChips() { renderRecognized(chipsRow, input.value); chipsRow.style.display = chipsRow.firstChild ? '' : 'none'; }
+    paintChips();
     refresh();
     btn.addEventListener('click', function () {
       var open = panel.style.display !== 'none';
@@ -4460,6 +4516,7 @@
     input.addEventListener('input', function () {
       try { localStorage.setItem(FILTER_KEY, input.value.trim()); } catch (e) {}
       refresh();
+      paintChips();
     });
     input.addEventListener('keydown', function (e) {
       if (e.key === 'Enter') { e.preventDefault(); input.blur(); }
@@ -4469,6 +4526,7 @@
       input.value = '';
       try { localStorage.removeItem(FILTER_KEY); } catch (e) {}
       refresh();
+      paintChips();
       input.focus();
     });
   })();
