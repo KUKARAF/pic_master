@@ -6912,7 +6912,7 @@ def create_app(data_root: str) -> FastAPI:
             from concurrent.futures import ThreadPoolExecutor
             try:
                 use_worker = _worker_client is not None and _worker_client.is_configured()
-                local = None if use_worker else nsfw_detector.get_detector()
+                local = None if use_worker else nsfw_detector.get_detector().load()
                 consecutive_failures = 0
 
                 def prep(item):

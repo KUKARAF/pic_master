@@ -870,7 +870,7 @@ def handle_nsfw_scan(path, data, request_id, link_id, remote_identity, requested
     try:
         from . import nsfw_detector  # hook-allow: lazy -- only nudenet/onnxruntime/cv2, no torch
         req = worker_protocol.unpack(data)
-        det = nsfw_detector.get_detector()
+        det = nsfw_detector.get_detector().load()  # fail the WHOLE request loudly if the GPU/model is broken
         results = []
         for it in req["items"]:
             r = {"name": it.get("name"), "detections": [], "error": None}

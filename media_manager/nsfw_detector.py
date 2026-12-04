@@ -116,22 +116,44 @@ def ensure_model_file(choice=None, log=print) -> str | None:
     return path
 
 
+class NsfwAcceleratorError(RuntimeError):
+    """The accelerator onnxruntime session could not be created / is not the one in use.
+    Deliberately NOT swallowed into a CPU fallback — a silent CPU run of the 640m model is ~50x
+    slower and would just look like a hung job."""
+
+
 def _providers():
-    """onnxruntime providers: the project's device choice (Intel Arc -> OpenVINO GPU, NVIDIA ->
-    CUDA) via compute.onnx_providers(); when that can't answer (torch-free host: it probes torch)
-    fall back to whatever accelerator EP this onnxruntime build ships. CPU is always last."""
+    """(providers, expected_first). The project's device choice via compute.onnx_providers()
+    (Intel Arc -> OpenVINO GPU, NVIDIA -> CUDA); on a torch-free host (compute probes torch) sniff
+    the accelerator EP this onnxruntime build ships. CPU only when explicitly asked for
+    (MEDIA_DEVICE=cpu) — otherwise a missing accelerator is an error, not a fallback."""
+    if os.environ.get('MEDIA_DEVICE', '').strip().lower() == 'cpu':
+        return ['CPUExecutionProvider'], 'CPUExecutionProvider'  # explicit opt-in only
+    dev = None
     try:
         from . import compute  # hook-allow: lazy
-        return compute.onnx_providers()
-    except Exception:  # hook-allow: broad -- torch absent / probe failed; fall back to EP sniffing
-        import onnxruntime as ort  # hook-allow: lazy
-        have = set(ort.get_available_providers())
-        chain = []
-        if 'CUDAExecutionProvider' in have:
-            chain.append('CUDAExecutionProvider')
-        elif 'OpenVINOExecutionProvider' in have:
-            chain.append(('OpenVINOExecutionProvider', {'device_type': 'GPU'}))
-        return chain + ['CPUExecutionProvider']
+        dev = compute.torch_device()  # 'cpu' here means "no GPU found" -> falls to the error below
+    except ImportError:
+        pass  # torch absent: sniff the EPs below
+    import onnxruntime as ort  # hook-allow: lazy
+    have = set(ort.get_available_providers())
+    if dev == 'cuda' or (dev is None and 'CUDAExecutionProvider' in have):
+        want = 'CUDAExecutionProvider'
+        chain = [want]
+    elif dev == 'xpu' or (dev is None and 'OpenVINOExecutionProvider' in have):
+        want = 'OpenVINOExecutionProvider'
+        chain = [(want, {'device_type': 'GPU'})]
+    else:
+        raise NsfwAcceleratorError(
+            f'No GPU execution provider for NSFW scanning (device={dev!r}, onnxruntime offers '
+            f'{sorted(have)}). Install onnxruntime-openvino (Intel Arc) or onnxruntime-gpu (NVIDIA) '
+            'on this host, or set MEDIA_DEVICE=cpu to run on CPU on purpose.')
+    if want not in have:
+        raise NsfwAcceleratorError(
+            f'{want} is not available in this onnxruntime build (has {sorted(have)}): install '
+            f'{"onnxruntime-openvino" if "OpenVINO" in want else "onnxruntime-gpu"} in place of '
+            'plain onnxruntime, or set MEDIA_DEVICE=cpu to run on CPU on purpose.')
+    return chain + ['CPUExecutionProvider'], want
 
 
 class NsfwDetector:
@@ -143,6 +165,13 @@ class NsfwDetector:
         self.model_id = model_id(self._choice)
         self._det = None
         self._lock = threading.Lock()
+
+    def load(self):
+        """Build the session now (downloads weights / initialises the accelerator). Raises
+        NsfwAcceleratorError / ImportError / OSError on failure — call before a batch so a broken
+        setup fails the whole request loudly instead of becoming N per-image errors."""
+        self._ensure()
+        return self
 
     def _ensure(self):
         if self._det is None:
@@ -156,16 +185,23 @@ class NsfwDetector:
                 det = NudeDetector(model_path=path)
                 shape = det.onnx_session.get_inputs()[0].shape
                 res = int(shape[2]) if isinstance(shape[2], int) else 640
-            # NudeDetector builds its session with ORT's default (CPU) providers; rebuild it on
-            # the accelerator. Any failure keeps the CPU session it already made.
+            # NudeDetector builds its session with ORT's default (CPU) providers; rebuild it on the
+            # accelerator and VERIFY it took — ORT itself silently drops to the next provider when
+            # an EP fails to initialise, so check what is actually active.
+            providers, want = _providers()
             try:
                 det.onnx_session = ort.InferenceSession(
                     path or os.path.join(os.path.dirname(__import__('nudenet').__file__), '320n.onnx'),
-                    providers=_providers())
-            except Exception as exc:  # hook-allow: broad -- GPU EP init failure -> stay on CPU
-                print(f'[nsfw] accelerator session failed ({exc}); using CPU', flush=True)
-            det.input_width = det.input_height = res
+                    providers=providers)
+            except Exception as exc:  # hook-allow: broad -- re-raised as the loud, specific error
+                raise NsfwAcceleratorError(f'{want} session failed to initialise: {exc}') from exc
             used = det.onnx_session.get_providers()
+            if not used or used[0] != want:
+                raise NsfwAcceleratorError(
+                    f'{want} was requested but onnxruntime is running on {used} — the accelerator '
+                    'failed to initialise (check the GPU runtime / drivers); refusing to scan on CPU. '
+                    'Set MEDIA_DEVICE=cpu to run on CPU on purpose.')
+            det.input_width = det.input_height = res
             print(f'[nsfw] {self.model_id} @ {res}px on {used}', flush=True)
             self._det = det
         return self._det

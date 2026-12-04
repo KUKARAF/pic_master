@@ -44,6 +44,9 @@ def _fake_detector(monkeypatch, by_color):
     class Fake:
         model_id = 'fake'
 
+        def load(self):
+            return self
+
         def detect(self, data):
             px = Image.open(io.BytesIO(data)).getpixel((0, 0))
             return by_color[max(range(3), key=lambda i: px[i])]
@@ -95,6 +98,9 @@ def test_worker_handler_wire_shape(monkeypatch):
     class Fake:
         model_id = 'fake'
 
+        def load(self):
+            return self
+
         def detect(self, data):
             if data == b'bad':
                 raise ValueError('boom')
@@ -126,3 +132,68 @@ def test_model_selection_and_download_guard(tmp_path, monkeypatch):
     monkeypatch.setattr('urllib.request.urlopen', lambda *a, **k: (_ for _ in ()).throw(OSError('no net')))
     with pytest.raises(OSError):
         nsfw_detector.ensure_model_file('640m', log=lambda *_: None)
+
+
+def _fake_ort(monkeypatch, available, active):
+    import sys
+    import types
+
+    class Sess:
+        def __init__(self, path, providers=None):
+            self.providers = providers
+
+        def get_providers(self):
+            return active
+
+    ort = types.SimpleNamespace(get_available_providers=lambda: available, InferenceSession=Sess)
+    monkeypatch.setitem(sys.modules, 'onnxruntime', ort)
+
+    class FakeNude:
+        def __init__(self, model_path=None):
+            self.onnx_session = types.SimpleNamespace(get_inputs=lambda: [types.SimpleNamespace(shape=[1, 3, 640, 640])])
+
+    monkeypatch.setitem(sys.modules, 'nudenet', types.SimpleNamespace(NudeDetector=FakeNude, __file__='/x/nudenet/__init__.py'))
+    monkeypatch.setattr(nsfw_detector, 'ensure_model_file', lambda *a, **k: '/x/640m.onnx')
+
+
+def test_no_silent_cpu_fallback(monkeypatch):
+    from media_manager import compute
+    monkeypatch.delenv('MEDIA_DEVICE', raising=False)
+    monkeypatch.setattr(compute, 'torch_device', lambda: 'xpu')
+
+    # 1) wanted Intel GPU but the build has no OpenVINO EP -> loud, actionable error
+    _fake_ort(monkeypatch, ['CPUExecutionProvider'], ['CPUExecutionProvider'])
+    with pytest.raises(nsfw_detector.NsfwAcceleratorError, match='onnxruntime-openvino'):
+        nsfw_detector.NsfwDetector().load()
+
+    # 2) EP present but ORT silently dropped to CPU at init -> loud
+    _fake_ort(monkeypatch, ['OpenVINOExecutionProvider', 'CPUExecutionProvider'], ['CPUExecutionProvider'])
+    with pytest.raises(nsfw_detector.NsfwAcceleratorError, match='refusing to scan on CPU'):
+        nsfw_detector.NsfwDetector().load()
+
+    # 3) accelerator genuinely active -> loads
+    _fake_ort(monkeypatch, ['OpenVINOExecutionProvider', 'CPUExecutionProvider'],
+              ['OpenVINOExecutionProvider', 'CPUExecutionProvider'])
+    assert nsfw_detector.NsfwDetector().load().model_id == 'nudenet-3.4-640m'
+
+    # 4) torch finding no GPU is NOT permission to use the CPU...
+    monkeypatch.setattr(compute, 'torch_device', lambda: 'cpu')
+    _fake_ort(monkeypatch, ['CPUExecutionProvider'], ['CPUExecutionProvider'])
+    with pytest.raises(nsfw_detector.NsfwAcceleratorError, match='MEDIA_DEVICE=cpu'):
+        nsfw_detector.NsfwDetector().load()
+    # ...only an explicit MEDIA_DEVICE=cpu is
+    monkeypatch.setenv('MEDIA_DEVICE', 'cpu')
+    assert nsfw_detector.NsfwDetector().load()
+
+
+def test_worker_fails_whole_request_when_gpu_broken(monkeypatch):
+    class Broken:
+        model_id = 'x'
+
+        def load(self):
+            raise nsfw_detector.NsfwAcceleratorError('OpenVINOExecutionProvider session failed')
+    monkeypatch.setattr(nsfw_detector, 'get_detector', lambda: Broken())
+    req = worker_protocol.pack({'items': [{'name': 'x.jpg', 'image': b'ok'}]})
+    resp = worker_protocol.unpack(worker_server.HANDLERS[worker_protocol.PATH_NSFW_SCAN](
+        worker_protocol.PATH_NSFW_SCAN, req, None, None, None, None))
+    assert resp['results'] == [] and 'OpenVINO' in resp['error']
