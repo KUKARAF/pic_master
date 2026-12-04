@@ -6,6 +6,8 @@ Grammar (whitespace separated terms)::
     #beach #"new year"        a tag
     category:cars             a category      (category:"old cars")
     set:bogota  set:"bogota trip"   a set
+    age=30  age<35  age>=20  age=20-30    estimated face age (also ``age:30``)
+    gender=M  gender=F  gender:female     estimated face gender (M/F/male/female)
     anything else             free text -> semantic (SigLIP 2) query
 
 ``not`` (a standalone word, any case) or a ``-`` prefix negates the NEXT term:
@@ -16,9 +18,12 @@ negated. A trailing ``not`` with nothing after it is plain free text. Quotes gro
 A bare ``-`` or ``@``/``#``/``key:`` with an empty value is treated as free text.
 """
 from dataclasses import dataclass, field
+import re
 from typing import List
 
 KINDS = ('people', 'tags', 'categories', 'sets')
+_AGE_RE = re.compile(r'^age(<=|>=|!=|=|<|>|:)(\d+(?:\.\d+)?)(?:-(\d+(?:\.\d+)?))?$', re.I)
+_GENDER_RE = re.compile(r'^gender(=|:|!=)(m|f|male|female)$', re.I)
 _PREFIX_KINDS = {'category': 'categories', 'cat': 'categories', 'set': 'sets',
                  'tag': 'tags', 'person': 'people', 'people': 'people'}
 
@@ -35,15 +40,23 @@ class ParsedQuery:
     sets_exclude: List[str] = field(default_factory=list)
     semantic_positive: str = ''
     semantic_negative: str = ''
+    # Face age/gender conditions: age -> [(op, value, negated)], op in < <= > >= = !=;
+    # gender -> [('M'|'F', negated)]. A face must satisfy ALL non-negated conditions;
+    # a negated condition excludes any photo having a face that satisfies it.
+    age_conds: List[tuple] = field(default_factory=list)
+    gender_conds: List[tuple] = field(default_factory=list)
 
     def has_filters(self):
-        return any(getattr(self, f'{k}_{s}') for k in KINDS for s in ('include', 'exclude'))
+        return bool(self.age_conds or self.gender_conds) or any(
+            getattr(self, f'{k}_{s}') for k in KINDS for s in ('include', 'exclude'))
 
     def is_empty(self):
         return not (self.has_filters() or self.semantic_positive or self.semantic_negative)
 
     def to_dict(self):
         d = {f'{k}_{s}': list(getattr(self, f'{k}_{s}')) for k in KINDS for s in ('include', 'exclude')}
+        d['age_conds'] = [list(c) for c in self.age_conds]
+        d['gender_conds'] = [list(c) for c in self.gender_conds]
         d['semantic_positive'] = self.semantic_positive
         d['semantic_negative'] = self.semantic_negative
         return d
@@ -92,6 +105,10 @@ def _tokenize(s):
             value = value.strip()
             if not value:
                 continue
+            if _AGE_RE.match(value):
+                kind = 'age'
+            elif _GENDER_RE.match(value):
+                kind = 'gender'
         out.append((kind, value, neg))
     return out
 
@@ -107,7 +124,25 @@ def parse_query(text):
             continue
         negated = neg or pending
         pending = False
-        if kind == 'text':
+        if kind == 'age':
+            m = _AGE_RE.match(value)
+            op, lo, hi = m.group(1), float(m.group(2)), m.group(3)
+            op = '=' if op == ':' else op
+            if hi is not None:   # age=20-30 -> inclusive range
+                if negated:      # not in range == below lo OR above hi; keep as one range cond
+                    pq.age_conds.append(('range', (lo, float(hi)), True))
+                else:
+                    pq.age_conds.append(('>=', lo, False))
+                    pq.age_conds.append(('<=', float(hi), False))
+            else:
+                pq.age_conds.append((op, lo, negated))
+        elif kind == 'gender':
+            m = _GENDER_RE.match(value)
+            g = 'M' if m.group(2).lower().startswith('m') else 'F'
+            if m.group(1) == '!=':
+                negated = not negated
+            pq.gender_conds.append((g, negated))
+        elif kind == 'text':
             (neg_words if negated else pos).append(value)
         else:
             getattr(pq, f'{kind}_{"exclude" if negated else "include"}').append(value)

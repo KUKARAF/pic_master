@@ -90,3 +90,16 @@ def test_multiple_and_mixed():
 def test_to_dict_keys():
     d = parse_query('@a').to_dict()
     assert d['people_include'] == ['a'] and 'semantic_negative' in d and 'sets_exclude' in d
+
+
+def test_age_and_gender_terms():
+    q = parse_query('age=30 age<35 gender=M park')
+    assert q.age_conds == [('=', 30.0, False), ('<', 35.0, False)]
+    assert q.gender_conds == [('M', False)]
+    assert q.semantic_positive == 'park' and q.has_filters()
+    q = parse_query('age>=20 gender:female -gender=M not age<18 age=20-30')
+    assert ('>=', 20.0, False) in q.age_conds and ('<', 18.0, True) in q.age_conds
+    assert q.gender_conds == [('F', False), ('M', True)]
+    assert ('>=', 20.0, False) in q.age_conds and ('<=', 30.0, False) in q.age_conds
+    assert parse_query('age=old').semantic_positive == 'age=old'
+

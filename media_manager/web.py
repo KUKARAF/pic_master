@@ -6169,6 +6169,43 @@ def create_app(data_root: str) -> FastAPI:
             sets.append(set().union(*(cs for _n, cs in hits)))
         return sets, resolved, unresolved
 
+    def _age_gender_checksums(age_conds, gender_conds):
+        """Face age/gender conditions -> (include_set|None, exclude_set) of checksums.
+        Per face (manual estimate wins over ML, else newest): a face matches when it
+        satisfies every non-negated condition; those photos are included. A photo with
+        a face satisfying any negated condition is excluded."""
+        import operator
+        ops = {'<': operator.lt, '<=': operator.le, '>': operator.gt, '>=': operator.ge,
+               '=': lambda a, b: abs(a - b) < 0.5, '!=': lambda a, b: abs(a - b) >= 0.5}
+
+        def age_ok(age, op, val):
+            if age is None:
+                return False
+            if op == 'range':
+                return val[0] <= age <= val[1]
+            if op == '=':
+                return round(age) == round(val)   # age=30 matches an estimate of 29.6..30.4
+            return ops[op](age, val)
+
+        faces = {}
+        for cs, ref, age, gender, model in manual.conn.execute(
+                'SELECT checksum, face_ref, age, gender, model FROM face_age_estimates '
+                'ORDER BY (model = \'manual\') ASC, created_at ASC'):
+            faces[ref] = (cs, age, (gender or '')[:1].upper())   # later rows (manual/newest) override
+        pos = [c for c in age_conds if not c[2]]
+        neg = [c for c in age_conds if c[2]]
+        gpos = [g for g, n in gender_conds if not n]
+        gneg = [g for g, n in gender_conds if n]
+        include, exclude = ({} if (pos or gpos) else None), set()
+        for cs, age, g in faces.values():
+            if gneg and g in gneg and not neg:
+                exclude.add(cs)
+            if neg and any(age_ok(age, c[0], c[1]) for c in neg) and (not gneg or g in gneg):
+                exclude.add(cs)
+            if include is not None and all(age_ok(age, c[0], c[1]) for c in pos) and (not gpos or g in gpos):
+                include[cs] = True
+        return (set(include) if include is not None else None), exclude
+
     def _unified_filter(parsed, maps):
         """Apply a ParsedQuery's include/exclude filters. Returns (include_set|None,
         exclude_set, resolved{kind:[..]}, unresolved{kind:[..]}). Includes AND together
@@ -6181,6 +6218,11 @@ def create_app(data_root: str) -> FastAPI:
                    'categories': category_map}
         include, exclude = None, set()
         resolved, unresolved = {}, {}
+        if parsed.age_conds or parsed.gender_conds:
+            a_inc, a_exc = _age_gender_checksums(parsed.age_conds, parsed.gender_conds)
+            exclude |= a_exc
+            if a_inc is not None:
+                include = a_inc if include is None else include & a_inc
         for kind, lookup in lookups.items():
             for side in ('include', 'exclude'):
                 names = getattr(parsed, f'{kind}_{side}')
@@ -6271,6 +6313,8 @@ def create_app(data_root: str) -> FastAPI:
             for side in ('include', 'exclude'):
                 attr = f'{kind}_{side}'
                 setattr(merged, attr, getattr(parsed, attr) + getattr(base, attr))
+        merged.age_conds = parsed.age_conds + base.age_conds
+        merged.gender_conds = parsed.gender_conds + base.gender_conds
         limit, offset = max(1, min(int(body.limit), 500)), max(0, int(body.offset))
         pos, neg = parsed.semantic_positive, parsed.semantic_negative
         ref_id = body.reference_file_id

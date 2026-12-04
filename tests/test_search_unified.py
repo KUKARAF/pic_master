@@ -163,3 +163,26 @@ def test_reference_file(env):
 def test_embed_failure_502(env):
     client, _ = env
     assert client.post('/api/search/unified', json={'q': 'boom'}).status_code == 502
+
+
+def test_age_gender_filters(env):
+    client, ids = env
+    manual = client.app.state.dbs[2]
+    cks = {n: (n * 12)[:40].ljust(40, 'x') for n in ids}
+    now = 1
+    for n, ref, age, g in (('a', 'auto:1', 30.2, 'male'), ('b', 'auto:2', 22.0, 'female'),
+                           ('c', 'auto:3', 41.0, 'female')):
+        manual.conn.execute('INSERT OR REPLACE INTO face_age_estimates (checksum, face_ref, age, gender, model, created_at)'
+                            ' VALUES (?,?,?,?,?,?)', (cks[n], ref, age, g, 'mivolo', now))
+    manual.conn.commit()
+    assert _names(_search(client, 'age=30'), ids) == ['a']
+    assert sorted(_names(_search(client, 'age<35'), ids)) == ['a', 'b']
+    assert sorted(_names(_search(client, 'gender=F'), ids)) == ['b', 'c']
+    assert _names(_search(client, 'gender=F age>30'), ids) == ['c']
+    assert sorted(_names(_search(client, '@john gender=F'), ids)) == ['b']
+    assert sorted(_names(_search(client, 'not gender=F'), ids)) == ['a', 'd']
+    # manual estimate overrides the ML one
+    manual.conn.execute('INSERT INTO face_age_estimates (checksum, face_ref, age, gender, model, created_at)'
+                        ' VALUES (?,?,?,?,?,?)', (cks['a'], 'auto:1', 50.0, 'female', 'manual', 0))
+    manual.conn.commit()
+    assert _names(_search(client, 'age=50 gender=F'), ids) == ['a']
