@@ -418,7 +418,7 @@ JOB_WEIGHTS: dict[str, JobWeight] = {
     '/api/detect-faces/start':       JobWeight(gpu=60, cpu=35, ram_mb=2000, exclusive_group='faces'),
     '/api/scan-video-faces/start':   JobWeight(gpu=55, cpu=40, ram_mb=2000, exclusive_group='faces'),
     '/api/estimate-age/start':       JobWeight(gpu=35, cpu=20, ram_mb=1000, exclusive_group='faces'),
-    '/api/nsfw-scan/start':          JobWeight(gpu=0,  cpu=45, ram_mb=800),
+    '/api/nsfw-scan/start':          JobWeight(gpu=35, cpu=35, ram_mb=1200),
     '/api/faces/renormalize/start':  JobWeight(gpu=0,  cpu=20, ram_mb=1500, exclusive_group='faces'),
     '/api/body-index/start':         JobWeight(gpu=55, cpu=30, ram_mb=2000, exclusive_group='yolo'),
     '/api/link-faces-to-bodies/start': JobWeight(gpu=0, cpu=15, ram_mb=500, exclusive_group='yolo'),

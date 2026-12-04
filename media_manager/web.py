@@ -6950,7 +6950,7 @@ def create_app(data_root: str) -> FastAPI:
                                         raise
                                     except Exception as exc:  # hook-allow: broad — per-item
                                         results.append({'detections': [], 'error': str(exc)})
-                                model = nsfw_detector.MODEL_ID
+                                model = local.model_id
                             for (it, _data), r in zip(ok, results):
                                 if r.get('error'):
                                     errors.log(it[1], f"nsfw-scan: {r['error']}")

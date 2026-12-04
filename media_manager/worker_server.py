@@ -880,7 +880,7 @@ def handle_nsfw_scan(path, data, request_id, link_id, remote_identity, requested
                 r["error"] = f"{type(e).__name__}: {e}"
             results.append(r)
         return worker_protocol.pack({
-            "results": results, "model": nsfw_detector.MODEL_ID,
+            "results": results, "model": det.model_id,
             "proto": worker_protocol.NSFW_PROTOCOL_VERSION, "error": None})
     except Exception as e:  # hook-allow: broad -- report error to caller/job
         _log_handler_error(f"{worker_protocol.PATH_NSFW_SCAN}", e)

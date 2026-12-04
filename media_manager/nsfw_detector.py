@@ -15,9 +15,20 @@ less — that's the "slightly NSFW" band — and neutral classes (faces, feet, a
 """
 from __future__ import annotations
 
+import os
 import threading
 
-MODEL_ID = 'nudenet-3.4-320n'
+# Which NudeNet weights to run. MEDIA_NSFW_MODEL = '640m' (default: YOLOv8m @ 640 px, ~104 MB,
+# self-downloads once into WEIGHTS_DIR; much better recall on small / partial regions, meant for
+# the worker's GPU) | '320n' (the nano model bundled in the nudenet wheel, CPU-friendly) | a path
+# to any NudeNet-compatible .onnx (resolution is read from the model's input shape).
+MODEL_ENV = 'MEDIA_NSFW_MODEL'
+DEFAULT_MODEL = '640m'
+WEIGHTS_DIR = os.path.expanduser('~/.cache/media_manager/weights')
+MODEL_URLS = {
+    '640m': 'https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/640m.onnx',
+}
+_MODEL_BYTES = {'640m': 103_538_690}  # exact release asset size; anything else is a bad download
 
 LABEL_WEIGHTS = {
     'FEMALE_GENITALIA_EXPOSED': 1.0,
@@ -65,18 +76,98 @@ def top_label(detections):
 MAX_SIDE = 960
 
 
-class NsfwDetector:
-    """Lazy, thread-safe wrapper around nudenet.NudeDetector (one ORT session, serialized —
-    the 320n model is ~70 ms/image on CPU so a lock costs nothing)."""
+def model_choice() -> str:
+    return (os.environ.get(MODEL_ENV) or DEFAULT_MODEL).strip()
 
-    def __init__(self):
+
+def model_id(choice=None) -> str:
+    c = choice or model_choice()
+    return f'nudenet-3.4-{c}' if c in ('640m', '320n') else f'nudenet-custom-{os.path.basename(c)}'
+
+
+MODEL_ID = model_id(DEFAULT_MODEL)  # default; the live id is NsfwDetector.model_id
+
+
+def ensure_model_file(choice=None, log=print) -> str | None:
+    """Local path of the weights for `choice`, downloading the 640m on first use (atomic: a
+    partial download never leaves a half file behind). None = use the wheel's bundled 320n."""
+    c = choice or model_choice()
+    if c == '320n':
+        return None
+    if c != '640m':
+        if not os.path.isfile(c):
+            raise FileNotFoundError(f'{MODEL_ENV}={c!r} is not 640m, 320n or an existing .onnx file')
+        return c
+    path = os.path.join(WEIGHTS_DIR, '640m.onnx')
+    if os.path.isfile(path) and os.path.getsize(path) == _MODEL_BYTES['640m']:
+        return path
+    import urllib.request
+    os.makedirs(WEIGHTS_DIR, exist_ok=True)
+    tmp = path + '.part'
+    log(f'[nsfw] downloading {MODEL_URLS["640m"]} -> {path} ...')
+    with urllib.request.urlopen(MODEL_URLS['640m'], timeout=300) as resp, open(tmp, 'wb') as out:  # noqa: S310 (fixed GitHub release URL)
+        while chunk := resp.read(1 << 20):
+            out.write(chunk)
+    if os.path.getsize(tmp) != _MODEL_BYTES['640m']:
+        got = os.path.getsize(tmp)
+        os.unlink(tmp)
+        raise RuntimeError(f'NudeNet 640m download is {got} bytes, expected {_MODEL_BYTES["640m"]}; try again')
+    os.replace(tmp, path)
+    return path
+
+
+def _providers():
+    """onnxruntime providers: the project's device choice (Intel Arc -> OpenVINO GPU, NVIDIA ->
+    CUDA) via compute.onnx_providers(); when that can't answer (torch-free host: it probes torch)
+    fall back to whatever accelerator EP this onnxruntime build ships. CPU is always last."""
+    try:
+        from . import compute  # hook-allow: lazy
+        return compute.onnx_providers()
+    except Exception:  # hook-allow: broad -- torch absent / probe failed; fall back to EP sniffing
+        import onnxruntime as ort  # hook-allow: lazy
+        have = set(ort.get_available_providers())
+        chain = []
+        if 'CUDAExecutionProvider' in have:
+            chain.append('CUDAExecutionProvider')
+        elif 'OpenVINOExecutionProvider' in have:
+            chain.append(('OpenVINOExecutionProvider', {'device_type': 'GPU'}))
+        return chain + ['CPUExecutionProvider']
+
+
+class NsfwDetector:
+    """Lazy, thread-safe wrapper around nudenet.NudeDetector (one ORT session, serialized so the
+    GPU never sees concurrent runs of this model)."""
+
+    def __init__(self, choice=None):
+        self._choice = choice or model_choice()
+        self.model_id = model_id(self._choice)
         self._det = None
         self._lock = threading.Lock()
 
     def _ensure(self):
         if self._det is None:
             from nudenet import NudeDetector  # hook-allow: lazy — optional dep (nudenet)
-            self._det = NudeDetector()
+            import onnxruntime as ort  # hook-allow: lazy
+            path = ensure_model_file(self._choice)
+            if path is None:  # bundled 320n
+                det = NudeDetector()
+                res = 320
+            else:
+                det = NudeDetector(model_path=path)
+                shape = det.onnx_session.get_inputs()[0].shape
+                res = int(shape[2]) if isinstance(shape[2], int) else 640
+            # NudeDetector builds its session with ORT's default (CPU) providers; rebuild it on
+            # the accelerator. Any failure keeps the CPU session it already made.
+            try:
+                det.onnx_session = ort.InferenceSession(
+                    path or os.path.join(os.path.dirname(__import__('nudenet').__file__), '320n.onnx'),
+                    providers=_providers())
+            except Exception as exc:  # hook-allow: broad -- GPU EP init failure -> stay on CPU
+                print(f'[nsfw] accelerator session failed ({exc}); using CPU', flush=True)
+            det.input_width = det.input_height = res
+            used = det.onnx_session.get_providers()
+            print(f'[nsfw] {self.model_id} @ {res}px on {used}', flush=True)
+            self._det = det
         return self._det
 
     @staticmethod

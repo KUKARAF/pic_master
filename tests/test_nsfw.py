@@ -42,6 +42,8 @@ def client(tmp_path, monkeypatch):
 
 def _fake_detector(monkeypatch, by_color):
     class Fake:
+        model_id = 'fake'
+
         def detect(self, data):
             px = Image.open(io.BytesIO(data)).getpixel((0, 0))
             return by_color[max(range(3), key=lambda i: px[i])]
@@ -91,6 +93,8 @@ def test_scan_job_then_review_api(client, monkeypatch):
 
 def test_worker_handler_wire_shape(monkeypatch):
     class Fake:
+        model_id = 'fake'
+
         def detect(self, data):
             if data == b'bad':
                 raise ValueError('boom')
@@ -103,3 +107,22 @@ def test_worker_handler_wire_shape(monkeypatch):
     assert resp['results'][0]['detections'] == [['ANUS_EXPOSED', 0.5, 1, 2, 3, 4]]
     assert 'boom' in resp['results'][1]['error']
     assert worker_protocol.PATH_NSFW_SCAN in worker_protocol.ALL_PATHS
+
+
+def test_model_selection_and_download_guard(tmp_path, monkeypatch):
+    monkeypatch.delenv(nsfw_detector.MODEL_ENV, raising=False)
+    assert nsfw_detector.model_choice() == '640m' and nsfw_detector.model_id() == 'nudenet-3.4-640m'
+    monkeypatch.setenv(nsfw_detector.MODEL_ENV, '320n')
+    assert nsfw_detector.ensure_model_file() is None          # bundled nano model
+    assert nsfw_detector.model_id() == 'nudenet-3.4-320n'
+    with pytest.raises(FileNotFoundError):
+        nsfw_detector.ensure_model_file('/nope/x.onnx')
+    custom = tmp_path / 'x.onnx'
+    custom.write_bytes(b'x')
+    assert nsfw_detector.ensure_model_file(str(custom)) == str(custom)
+    # a cached 640m of the wrong size is NOT trusted (would re-download)
+    monkeypatch.setattr(nsfw_detector, 'WEIGHTS_DIR', str(tmp_path))
+    (tmp_path / '640m.onnx').write_bytes(b'short')
+    monkeypatch.setattr('urllib.request.urlopen', lambda *a, **k: (_ for _ in ()).throw(OSError('no net')))
+    with pytest.raises(OSError):
+        nsfw_detector.ensure_model_file('640m', log=lambda *_: None)
