@@ -40,8 +40,8 @@
     <span id="bulk-set-status" class="sub"></span>
     {{ macros.grid_group_sets_toggle(grid_prefix) }}
   </div>
-  {% if tag or category or f %}
-  {{ macros.sort_controls(sort, order, {'tag': tag, 'category': category, 'f': f}) }}
+  {% if tag %}
+  {{ macros.sort_controls(sort, order, {'tag': tag}) }}
   {% endif %}
 </div>
 

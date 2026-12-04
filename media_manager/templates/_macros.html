@@ -236,11 +236,10 @@
 {# Sort control shared by gallery/search/set-detail — a plain GET form so it works
    without JS, preserving whatever other query params the page already has via
    hidden inputs passed in `extra_params` (a dict). #}
-{% macro sort_controls(sort, order, extra_params={}, show_filename=False, show_manual=False, show_favorites=False, show_size=False, show_nsfw=True) %}
+{% macro sort_controls(sort, order, extra_params={}, show_filename=False, show_manual=False, show_favorites=False, show_size=False) %}
 <form class="sort-controls" method="get" style="display:inline-flex;align-items:center;gap:6px;">
   {% for key, value in extra_params.items() %}
-  {% if value is string %}{% if value %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endif %}
-  {% elif value %}{% for v in value %}<input type="hidden" name="{{ key }}" value="{{ v }}">{% endfor %}{% endif %}
+  {% if value %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endif %}
   {% endfor %}
   <label class="sub" for="sort-select" style="font-size:0.85em;">Sort by</label>
   <select name="sort" id="sort-select" onchange="this.form.submit()">
@@ -249,7 +248,6 @@
     <option value="age" {{ 'selected' if sort == 'age' }}>Estimated age</option>
     {% if show_filename %}<option value="filename" {{ 'selected' if sort == 'filename' }}>Filename</option>{% endif %}
     {% if show_size %}<option value="size" {{ 'selected' if sort == 'size' }}>File size</option>{% endif %}
-    {% if show_nsfw %}<option value="nsfw" {{ 'selected' if sort == 'nsfw' }}>NSFW score</option>{% endif %}
     {% if show_manual %}<option value="manual" {{ 'selected' if sort == 'manual' }}>Manual order</option>{% endif %}
     {% if show_favorites %}<option value="favorites" {{ 'selected' if sort == 'favorites' }}>Most favorited</option>{% endif %}
   </select>
@@ -262,9 +260,6 @@
     {% elif sort == 'size' %}
     <option value="desc" {{ 'selected' if order == 'desc' }}>Largest first</option>
     <option value="asc" {{ 'selected' if order == 'asc' }}>Smallest first</option>
-    {% elif sort == 'nsfw' %}
-    <option value="desc" {{ 'selected' if order == 'desc' }}>Highest first</option>
-    <option value="asc" {{ 'selected' if order == 'asc' }}>Lowest first</option>
     {% elif sort == 'favorites' %}
     <option value="desc" {{ 'selected' if order == 'desc' }}>Most favorited</option>
     <option value="asc" {{ 'selected' if order == 'asc' }}>Least favorited</option>

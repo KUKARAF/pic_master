@@ -15,9 +15,6 @@ insightface
 # https://download.pytorch.org/whl/xpu) on a host with the Intel GPU runtime
 # (Level-Zero + compute-runtime). See media_manager/compute.py.
 onnxruntime
-# NSFW scoring (nsfw_detector.py): NudeNet 3.x body-part detector — MIT, bundles its 320n ONNX
-# model, needs only numpy + onnxruntime + opencv (torch-free, so it fits the worker).
-nudenet
 open_clip_torch
 # torch/torchvision are PINNED so a `media-manager` reinstall never silently bumps
 # them. Unpinned, a reinstall jumps torch to a build that stops detecting the Intel

@@ -327,25 +327,6 @@ class WorkerClient:
             out.append((d[0], float(d[1]), float(d[2]), float(d[3]), float(d[4]), float(d[5])))
         return out
 
-    def nsfw_scan(self, items: list) -> dict:
-        """Raw NudeNet detections for ``items`` ([(name, image_bytes), ...]) via the worker.
-        Returns {"results": [{name, detections, error}], "model": str}. A transport/worker-level
-        failure raises WorkerError (an un-redeployed worker says so)."""
-        self.record("nsfw_scan", f"{len(items)} images")
-        try:
-            resp = self.request(
-                worker_protocol.PATH_NSFW_SCAN,
-                {"items": [{"name": n, "image": b} for n, b in items]}, timeout=300)
-        except WorkerError as exc:
-            if "404" in str(exc):
-                raise WorkerError("nsfw_scan: worker needs redeploy (no nsfw_scan handler)") from exc
-            raise
-        if resp.get("error"):
-            raise WorkerError(f"nsfw_scan: {resp['error']}")
-        if len(resp.get("results") or []) != len(items):
-            raise WorkerError("nsfw_scan: worker returned a mismatched result count")
-        return resp
-
     def pattern_query(self, image_bytes: bytes, box, name: str = "<query>"):
         """Descriptor for one region (find-by-pattern query). `box` is [x1,y1,x2,y2] in
         image pixels, or None for the whole image. Returns a float32 np.ndarray or None.

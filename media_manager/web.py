@@ -45,7 +45,7 @@ from pydantic import BaseModel
 
 from media_manager import (
     body_index, broken_finder, compute, czkawka, exif_reader, face_clusters, face_timing, file_inventory, folder_ml, frames, geonames, gpu_search,
-    location_mask, location_place, near_dup, nsfw_detector, object_index, person_cleanup, pattern_deep, pattern_dino, phasher, region_index, remote_index_builder,
+    location_mask, location_place, near_dup, object_index, person_cleanup, pattern_deep, pattern_dino, phasher, region_index, remote_index_builder,
     scan_status, set_image, set_render, set_video, video_decode, worker_client,
     worker_config,
 )
@@ -1939,13 +1939,6 @@ def create_app(data_root: str) -> FastAPI:
             return db.get_checksums_for_city(int(v))
         if t == 'file':
             return {row[2] for row in db.search_by_path_substring(v, limit=200)}
-        if t == 'nsfw':
-            # value = minimum NSFW score 0..1 (e.g. f=nsfw:0.5); see the /nsfw page.
-            try:
-                lo = float(v)
-            except ValueError:
-                return set()
-            return {cs for cs, sc in manual.get_nsfw_scores().items() if sc >= lo}
         return set()
 
     def _intersect_chips(chips, category_map=None, tag_map=None, set_map=None, identity_map=None):
@@ -2074,13 +2067,6 @@ def create_app(data_root: str) -> FastAPI:
             undated = [r for r in file_rows if r['taken_at'] is None]
             dated.sort(key=lambda r: r['taken_at'], reverse=reverse)
             return dated + undated
-        if sort == 'nsfw':
-            # NSFW score (see /nsfw); unscanned rows always sort LAST, either direction.
-            scores = manual.get_nsfw_scores([r['checksum'] for r in file_rows])
-            scored = [r for r in file_rows if r['checksum'] in scores]
-            unscored = [r for r in file_rows if r['checksum'] not in scores]
-            scored.sort(key=lambda r: scores[r['checksum']], reverse=reverse)
-            return scored + unscored
         if sort == 'favorites':
             counts = manual.get_favorite_counts([r['checksum'] for r in file_rows])
             return sorted(file_rows, key=lambda r: counts.get(r['checksum'], 0), reverse=reverse)
@@ -3612,7 +3598,6 @@ def create_app(data_root: str) -> FastAPI:
             'tag': tag,
             'start': start,
             'category': category,
-            'f': f,
             'message': message,
             'all_tags': all_tags,
             'all_categories': all_categories,
@@ -4947,7 +4932,6 @@ def create_app(data_root: str) -> FastAPI:
     capture_frames_job = {'running': False, 'done': 0, 'total': 0, 'error': None}
     video_face_scan_job = {'running': False, 'done': 0, 'total': 0, 'matched': 0, 'captured': 0, 'error': None}
     estimate_age_job = {'running': False, 'done': 0, 'total': 0, 'error': None, 'failed': 0}
-    nsfw_scan_job = {'running': False, 'done': 0, 'total': 0, 'error': None, 'failed': 0, 'flagged': 0}
     detect_faces_job = {'running': False, 'done': 0, 'total': 0, 'matched': 0, 'error': None,
                         **face_timing.JOB_STAT_DEFAULTS}
     near_dup_job = {'running': False, 'done': 0, 'total': 0, 'groups': 0, 'error': None}
@@ -6873,133 +6857,6 @@ def create_app(data_root: str) -> FastAPI:
             'failed': estimate_age_job['failed'],
             'pending': len(_faces_needing_age()),
         }
-
-    # ------------------------------------------------------------------
-    # NSFW scoring (nsfw_detector.py): NudeNet detections -> 0..1 per photo, stored in
-    # manual.nsfw_scores. Runs on the worker when one is configured (torch-free ONNX), else
-    # locally (needs the `nudenet` package). The raw detections are stored, so changing the
-    # label weights + POST /api/nsfw-scan/rescore re-scores without re-scanning.
-    # ------------------------------------------------------------------
-    NSFW_FLAG_THRESHOLD = 0.5
-    NSFW_BATCH = 16
-
-    def _nsfw_candidates(include_trashed=False, rescan=False):
-        """[(checksum, rel_path, file_id)] of non-hidden images still to scan (hidden = captured
-        video stills / generated files — never offered, same rule as the library listings)."""
-        done = set() if rescan else manual.get_nsfw_scanned_checksums()
-        trashed = set() if include_trashed else manual.get_trashed_checksums()
-        cur = db.conn.cursor()
-        cur.execute('SELECT id, path, checksum FROM files_with_path WHERE hidden = 0')
-        return [(cs, path, fid) for fid, path, cs in cur.fetchall()
-                if cs and cs not in done and cs not in trashed
-                and os.path.splitext(path)[1].lower() in IMAGE_EXTENSIONS]
-
-    def _nsfw_prepare(abs_path):
-        """Upright, shrunk JPEG bytes of a photo — small to upload (the model sees 320 px)."""
-        import io
-        img = open_upright_rgb(abs_path)
-        if max(img.size) > 960:
-            img.thumbnail((960, 960))
-        buf = io.BytesIO()
-        img.save(buf, 'JPEG', quality=88)
-        return buf.getvalue()
-
-    def _nsfw_pending_count():
-        return len(_nsfw_candidates())
-
-    @app.post('/api/nsfw-scan/start')
-    def api_nsfw_scan_start(include_trashed: bool = False, rescan: bool = False):
-        """Score every not-yet-scanned image for NSFW content (rescan=true redoes all)."""
-        if nsfw_scan_job['running']:
-            return {'started': False, 'message': 'NSFW scan already running.'}
-        candidates = _nsfw_candidates(include_trashed, rescan)
-        nsfw_scan_job.update(running=True, done=0, total=len(candidates), error=None, failed=0,
-                             flagged=0, cancel_requested=False)
-
-        def _run():
-            from concurrent.futures import ThreadPoolExecutor
-            try:
-                use_worker = _worker_client is not None and _worker_client.is_configured()
-                local = None if use_worker else nsfw_detector.get_detector().load()
-                consecutive_failures = 0
-
-                def prep(item):
-                    cs, rel, fid = item
-                    abs_path = _live_abs_path(fid, rel)
-                    if abs_path is None:
-                        return item, None, 'file missing on disk'
-                    try:
-                        return item, _nsfw_prepare(abs_path), None
-                    except Exception as exc:  # hook-allow: broad — per-item isolation
-                        return item, None, f'decode failed: {exc}'
-
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    for i in range(0, len(candidates), NSFW_BATCH):
-                        if nsfw_scan_job.get('cancel_requested'):
-                            break
-                        prepared = list(pool.map(prep, candidates[i:i + NSFW_BATCH]))
-                        ok = [(it, data) for it, data, err in prepared if data is not None]
-                        failed = 0
-                        for it, data, err in prepared:
-                            if data is None:
-                                errors.log(it[1], f'nsfw-scan: {err}')
-                                failed += 1
-                        if ok:
-                            if use_worker:
-                                resp = _worker_client.nsfw_scan([(it[1], data) for it, data in ok])
-                                results = resp['results']
-                                model = resp.get('model') or nsfw_detector.MODEL_ID
-                            else:
-                                results = []
-                                for it, data in ok:
-                                    try:
-                                        results.append({'detections': local.detect(data), 'error': None})
-                                    except ImportError:
-                                        raise
-                                    except Exception as exc:  # hook-allow: broad — per-item
-                                        results.append({'detections': [], 'error': str(exc)})
-                                model = local.model_id
-                            for (it, _data), r in zip(ok, results):
-                                if r.get('error'):
-                                    errors.log(it[1], f"nsfw-scan: {r['error']}")
-                                    failed += 1
-                                    continue
-                                score = manual.save_nsfw_scan(it[0], r['detections'], model)
-                                if score >= NSFW_FLAG_THRESHOLD:
-                                    nsfw_scan_job['flagged'] += 1
-                        nsfw_scan_job['done'] = min(len(candidates), i + NSFW_BATCH)
-                        nsfw_scan_job['failed'] += failed
-                        consecutive_failures = consecutive_failures + 1 if failed and failed == len(prepared) else 0
-                        if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                            raise RuntimeError(
-                                f'Aborted: {consecutive_failures} batches in a row failed entirely '
-                                '— the scanner looks broken (see errors.log). Failed photos were '
-                                'not marked done and will be retried.')
-            except ImportError as exc:
-                nsfw_scan_job['error'] = (f'nudenet is not installed here ({exc}); install it '
-                                          '(uv pip install nudenet) or configure the worker.')
-            except Exception as exc:  # hook-allow: broad — background job; error surfaced in job status
-                nsfw_scan_job['error'] = compute.job_error_text(exc)
-            finally:
-                nsfw_scan_job['running'] = False
-
-        _spawn_job(_run)
-        return {'started': True, 'total': nsfw_scan_job['total']}
-
-    @app.get('/api/nsfw-scan/status')
-    def api_nsfw_scan_status():
-        j = nsfw_scan_job
-        out = {k: j[k] for k in ('running', 'done', 'total', 'error', 'failed', 'flagged')}
-        out['cancelled'] = bool(j.get('cancel_requested')) and not j['running']
-        # 'pending' re-reads every file row; the button polls every 1.5 s while running, so only
-        # compute it when idle (while running the remaining work is just total - done).
-        out['pending'] = max(0, j['total'] - j['done']) if j['running'] else _nsfw_pending_count()
-        return out
-
-    @app.post('/api/nsfw-scan/rescore')
-    def api_nsfw_rescore():
-        """Recompute all scores from the stored raw detections (after tuning LABEL_WEIGHTS)."""
-        return {'rescored': manual.rescore_nsfw()}
 
     def _faceless_images():
         """(fid, rel_path) for IMAGES with no faces detected yet (excludes .noface).
@@ -11617,48 +11474,6 @@ def create_app(data_root: str) -> FastAPI:
                  for r in db.get_broken_files(limit)]
         return {'items': items, 'total': db.count_broken_files()}
 
-    @app.get('/nsfw', response_class=HTMLResponse)
-    def nsfw_page(request: Request):
-        """Review queue of photos by NSFW score (sort + threshold range, mark OK / trash)."""
-        return templates.TemplateResponse(request, 'nsfw.html', {
-            'all_tags': manual.list_all_tags(),
-            'all_categories': _all_categories_for_nav(),
-            'flag_threshold': NSFW_FLAG_THRESHOLD,
-        })
-
-    @app.get('/api/nsfw/flagged')
-    def api_nsfw_flagged(min_score: float = NSFW_FLAG_THRESHOLD, max_score: float = 1.0,
-                         order: str = 'desc', offset: int = 0, limit: int = 120,
-                         include_reviewed: bool = False):
-        """Scored photos with min_score <= score <= max_score, by score (order=desc|asc). Trashed
-        and hidden files are left out; `label` is the detection that drove the score."""
-        import json
-        rows = manual.get_nsfw_flagged(min_score, max_score, include_reviewed)
-        trashed = manual.get_trashed_checksums()
-        if order == 'asc':
-            rows = rows[::-1]
-        items, total = [], 0
-        for cs, score, dets, reviewed in rows:
-            if cs in trashed:
-                continue
-            frow = db.get_file_by_checksum(cs)
-            if frow is None or frow['hidden']:
-                continue
-            total += 1
-            if total <= offset or len(items) >= limit:
-                continue
-            items.append({'file_id': frow['id'], 'checksum': cs, 'path': frow['path'],
-                          'score': score, 'reviewed_ok': bool(reviewed),
-                          'label': nsfw_detector.top_label(json.loads(dets))})
-        return {'items': items, 'total': total}
-
-    @app.post('/api/nsfw/{checksum}/ok')
-    def api_nsfw_mark_ok(checksum: str, ok: bool = True):
-        """A human cleared this photo: hide it from the review queue (score untouched)."""
-        if not manual.set_nsfw_reviewed(checksum, ok):
-            raise HTTPException(status_code=404, detail='No NSFW score for that file')
-        return {'checksum': checksum, 'reviewed_ok': ok}
-
     @app.get('/trash', response_class=HTMLResponse)
     def trash_page(request: Request):
         """Review the trash (soft-deleted content) and restore items. Deletion of the
@@ -13920,7 +13735,6 @@ def create_app(data_root: str) -> FastAPI:
             '/api/detect-faces/start': detect_faces_job,
             '/api/scan-video-faces/start': video_face_scan_job,
             '/api/estimate-age/start': estimate_age_job,
-            '/api/nsfw-scan/start': nsfw_scan_job,
             '/api/faces/renormalize/start': renormalize_job,
             '/api/body-index/start': body_index_job,
             '/api/link-faces-to-bodies/start': face_body_link_job,
@@ -14121,16 +13935,6 @@ def create_app(data_root: str) -> FastAPI:
     @app.post('/api/bulk-queue/clear-finished')
     def api_bulk_queue_clear_finished():
         return {'ok': True, 'removed': bulk_queue.clear_finished()}
-
-    @app.post('/api/bulk-cancel')
-    def api_bulk_cancel(start: str):
-        """Cancel a RUNNING bulk job by its start path (e.g. /api/nsfw-scan/start) — the Cancel
-        button next to each Bulk-page button. It stops after the batch in hand; same cooperative
-        flag the queue's Cancel uses, so it works for exactly the jobs the queue can cancel."""
-        path = _urlsplit(start).path
-        if path not in _bulk_cancel_jobs():
-            raise HTTPException(status_code=409, detail='this job cannot be cancelled')
-        return {'cancelled': _cancel_bulk_job(path)}
 
     @app.delete('/api/bulk-queue/{item_id}')
     def api_bulk_queue_cancel(item_id: str):

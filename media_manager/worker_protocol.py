@@ -108,18 +108,7 @@ PATH_EMBED_MASKED_PATHS = "embed_masked_paths"
 PATH_EMBED_MASKED_BATCH = "embed_masked_batch"
 MASKED_PROTOCOL_VERSION = 1
 
-# NSFW scoring (nsfw_detector.py, NudeNet 3.x on onnxruntime -- torch-free). One request carries N
-# images (already shrunk by the host):
-#   req:  {"items": [{"name": <str>, "image": <bytes>}, ...]}
-#   resp: {"results": [{"name", "detections": [[label, conf, x, y, w, h], ...], "error": None|str}],
-#          "model": nsfw_detector.MODEL_ID, "proto": NSFW_PROTOCOL_VERSION, "error": None|str}
-# The worker returns RAW detections only; the host scores them (nsfw_detector.score_detections) so
-# the label weights can be re-tuned without re-scanning. An old worker answers HTTP 404.
-PATH_NSFW_SCAN = "nsfw_scan"
-NSFW_PROTOCOL_VERSION = 1
-
 ALL_PATHS = [
-    PATH_NSFW_SCAN,
     PATH_EMBED_MASKED_PATHS,
     PATH_EMBED_MASKED_BATCH,
     PATH_PING,
