@@ -568,3 +568,15 @@ def test_move_entity_prompts_same_key_is_noop(tmp_path):
 
 if __name__ == '__main__':
     raise SystemExit(pytest.main([__file__, '-q']))
+
+
+def test_set_rename_collision_ignores_whitespace_and_case(tmp_path):
+    from media_manager.database import Database
+    os.makedirs(tmp_path / '.media')
+    Database(str(tmp_path / '.media' / 'media.db'))
+    c = TestClient(create_app(str(tmp_path)))
+    c.post('/api/sets', json={'name': 'Foo Bar'})
+    b = c.post('/api/sets', json={'name': 'Other'}).json()
+    for n in ('foo bar', 'Foo  Bar', 'Foo Bar', ' Foo Bar '):
+        r = c.put(f"/api/sets/{b['id']}", json={'name': n})
+        assert r.status_code == 409 and r.json()['conflict'] == 'name', n

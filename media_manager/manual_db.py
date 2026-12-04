@@ -2250,14 +2250,19 @@ class ManualDB(ThreadLocalDB):
         practice (SQLite treats every NULL studio as distinct for UNIQUE
         purposes, and studio is NULL on most sets), so this is what backs the
         rename-time "a set with this name already exists, merge them?" prompt."""
+        import re
+        import unicodedata
+
+        def norm(v):
+            # NFKC folds non-breaking spaces / compatibility forms; collapse
+            # whitespace runs so "Foo  Bar" and "Foo Bar" count as the same name.
+            return re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', v or '')).strip().casefold()
+
+        target = norm(name)
         cur = self.conn.cursor()
-        query = 'SELECT * FROM sets_with_studio WHERE LOWER(name) = LOWER(?)'
-        params = [name]
-        if exclude_id is not None:
-            query += ' AND id != ?'
-            params.append(exclude_id)
-        cur.execute(query, params)
-        return cur.fetchall()
+        cur.execute('SELECT * FROM sets_with_studio')
+        return [r for r in cur.fetchall()
+                if r['id'] != exclude_id and norm(r['name']) == target]
 
     def find_studio_variant(self, studio, exclude_set_id=None):
         """If a studio already exists elsewhere under a different exact
