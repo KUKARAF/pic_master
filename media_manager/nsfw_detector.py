@@ -25,9 +25,13 @@ import threading
 MODEL_ENV = 'MEDIA_NSFW_MODEL'
 DEFAULT_MODEL = '640m'
 WEIGHTS_DIR = os.path.expanduser('~/.cache/media_manager/weights')
+# The plain github.com/.../releases/download/... link now 302s anonymous clients to a login page
+# (a script gets a ~45 KB HTML file), so fetch the same release asset through the API endpoint,
+# which serves it anonymously when asked for application/octet-stream.
 MODEL_URLS = {
-    '640m': 'https://github.com/notAI-tech/NudeNet/releases/download/v3.4-weights/640m.onnx',
+    '640m': 'https://api.github.com/repos/notAI-tech/NudeNet/releases/assets/176832019',
 }
+MODEL_SHA256 = {'640m': '04fe3d77980780c1f8297dc6d7f942fd5b3abe6942a188f742a85241e4f634eb'}
 _MODEL_BYTES = {'640m': 103_538_690}  # exact release asset size; anything else is a bad download
 
 LABEL_WEIGHTS = {
@@ -101,17 +105,32 @@ def ensure_model_file(choice=None, log=print) -> str | None:
     path = os.path.join(WEIGHTS_DIR, '640m.onnx')
     if os.path.isfile(path) and os.path.getsize(path) == _MODEL_BYTES['640m']:
         return path
+    import hashlib
     import urllib.request
     os.makedirs(WEIGHTS_DIR, exist_ok=True)
     tmp = path + '.part'
-    log(f'[nsfw] downloading {MODEL_URLS["640m"]} -> {path} ...')
-    with urllib.request.urlopen(MODEL_URLS['640m'], timeout=300) as resp, open(tmp, 'wb') as out:  # noqa: S310 (fixed GitHub release URL)
-        while chunk := resp.read(1 << 20):
-            out.write(chunk)
-    if os.path.getsize(tmp) != _MODEL_BYTES['640m']:
-        got = os.path.getsize(tmp)
+    url = MODEL_URLS['640m']
+    log(f'[nsfw] downloading NudeNet 640m ({url}) -> {path} ...')
+    manual = (f'Download 640m.onnx from https://github.com/notAI-tech/NudeNet/releases/tag/v3.4-weights '
+              f'and put it at {path} (expected {_MODEL_BYTES["640m"]} bytes), or set {MODEL_ENV} to its path.')
+    req = urllib.request.Request(url, headers={'Accept': 'application/octet-stream',
+                                               'User-Agent': 'media-manager'})
+    digest = hashlib.sha256()
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp, open(tmp, 'wb') as out:  # noqa: S310 (fixed GitHub API URL)
+            while chunk := resp.read(1 << 20):
+                out.write(chunk)
+                digest.update(chunk)
+    except OSError as exc:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise RuntimeError(f'NudeNet 640m download failed ({exc}). {manual}') from exc
+    got = os.path.getsize(tmp)
+    if got != _MODEL_BYTES['640m'] or digest.hexdigest() != MODEL_SHA256['640m']:
         os.unlink(tmp)
-        raise RuntimeError(f'NudeNet 640m download is {got} bytes, expected {_MODEL_BYTES["640m"]}; try again')
+        raise RuntimeError(f'NudeNet 640m download is wrong ({got} bytes, expected '
+                           f'{_MODEL_BYTES["640m"]}; sha256 mismatch) — usually an HTML error/login '
+                           f'page instead of the model. {manual}')
     os.replace(tmp, path)
     return path
 

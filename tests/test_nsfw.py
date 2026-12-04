@@ -130,8 +130,20 @@ def test_model_selection_and_download_guard(tmp_path, monkeypatch):
     monkeypatch.setattr(nsfw_detector, 'WEIGHTS_DIR', str(tmp_path))
     (tmp_path / '640m.onnx').write_bytes(b'short')
     monkeypatch.setattr('urllib.request.urlopen', lambda *a, **k: (_ for _ in ()).throw(OSError('no net')))
-    with pytest.raises(OSError):
+    with pytest.raises(RuntimeError, match='download failed'):
         nsfw_detector.ensure_model_file('640m', log=lambda *_: None)
+
+    # a login/HTML page instead of the model is rejected (and leaves no .part behind)
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+    monkeypatch.setattr('urllib.request.urlopen', lambda *a, **k: Resp(b'<html>login</html>'))
+    with pytest.raises(RuntimeError, match='HTML error/login'):
+        nsfw_detector.ensure_model_file('640m', log=lambda *_: None)
+    assert not (tmp_path / '640m.onnx.part').exists()
 
 
 def _fake_ort(monkeypatch, available, active):
