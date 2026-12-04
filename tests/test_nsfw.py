@@ -209,3 +209,56 @@ def test_worker_fails_whole_request_when_gpu_broken(monkeypatch):
     resp = worker_protocol.unpack(worker_server.HANDLERS[worker_protocol.PATH_NSFW_SCAN](
         worker_protocol.PATH_NSFW_SCAN, req, None, None, None, None))
     assert resp['results'] == [] and 'OpenVINO' in resp['error']
+
+
+def test_cancel_and_status_and_search_chip(client, monkeypatch):
+    import threading
+    c, root = client
+    db, _errs, manual = c.app_state.state.dbs
+    scan_folder(db, manual, str(root), '.')
+    gate = threading.Event()
+
+    class Slow:
+        model_id = 'fake'
+
+        def load(self):
+            gate.wait(5)          # job sits here, "running", until the test releases it
+            return self
+
+        def detect(self, data):
+            return [['FEMALE_BREAST_EXPOSED', 0.9, 0, 0, 5, 5]]
+    monkeypatch.setattr(nsfw_detector, 'get_detector', lambda: Slow())
+
+    assert c.post('/api/nsfw-scan/start').json()['total'] == 3
+    st = c.get('/api/nsfw-scan/status').json()
+    assert st['running'] and st['total'] == 3 and st['pending'] == 3 and st['cancelled'] is False
+
+    assert c.post('/api/bulk-cancel?start=/api/nsfw-scan/start').json() == {'cancelled': True}
+    gate.set()
+    for _ in range(100):
+        st = c.get('/api/nsfw-scan/status').json()
+        if not st['running']:
+            break
+        time.sleep(0.05)
+    assert st['cancelled'] is True and st['done'] == 0 and st['error'] is None
+    assert st['pending'] == 3                      # nothing was scanned; a re-run picks it all up
+    # unknown / non-cancellable job paths are refused, idle job is a no-op
+    assert c.post('/api/bulk-cancel?start=/api/fetch-cities/start').status_code == 409
+    assert c.post('/api/bulk-cancel?start=/api/nsfw-scan/start').json() == {'cancelled': False}
+
+    # the queue panel path also lists it as cancellable while running
+    from media_manager import job_queue
+    assert '/api/nsfw-scan/start' in job_queue.JOB_WEIGHTS
+
+    # search chip: f=nsfw:<min score> ANDs with other filters; sort=nsfw is accepted
+    cs = [r['checksum'] for r in db.conn.execute('SELECT checksum FROM files_with_path').fetchall()]
+    manual.save_nsfw_scan(cs[0], [['FEMALE_BREAST_EXPOSED', 0.9, 0, 0, 1, 1]], 'm')
+    manual.save_nsfw_scan(cs[1], [['BUTTOCKS_COVERED', 0.8, 0, 0, 1, 1]], 'm')
+    import re
+
+    def shown(url):
+        return set(re.findall(r'/thumb/(\d+)', c.get(url).text))
+    assert len(shown('/search?f=nsfw:0.5')) == 1      # only the 0.9 photo
+    assert len(shown('/search?f=nsfw:0.2')) == 2      # 0.9 and the 0.24 swimwear one
+    assert not shown('/search?f=nsfw:0.99')
+    assert c.get('/search?f=nsfw:0.2&sort=nsfw&order=desc').status_code == 200

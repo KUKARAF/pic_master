@@ -121,9 +121,32 @@
       var countKey = btn.dataset.count || null;
       var countLabel = btn.dataset.countLabel || null;
 
+      // Progress bar + Cancel under the status text, shown only while the job runs.
+      var bar = document.createElement('progress');
+      bar.style.cssText = 'width:100%;max-width:340px;display:none;margin-top:4px;';
+      var cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.textContent = '✕ Cancel';
+      cancelBtn.style.cssText = 'display:none;margin-left:8px;';
+      statusEl.insertAdjacentElement('afterend', cancelBtn);
+      cancelBtn.insertAdjacentElement('afterend', bar);
+      function showProgress(on, d) {
+        bar.style.display = cancelBtn.style.display = on ? '' : 'none';
+        if (on) { bar.max = d.total || 1; bar.value = d.done || 0; cancelBtn.disabled = false; }
+      }
+      cancelBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var path = (btn.dataset.startBase || btn.dataset.start).split('?')[0];
+        cancelBtn.disabled = true;
+        statusEl.textContent = 'cancelling… (stops after the current batch)';
+        fetch('/api/bulk-cancel?start=' + encodeURIComponent(path), { method: 'POST' })
+          .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.detail || r.status); }); })
+          .catch(function (err) { statusEl.textContent = 'cannot cancel: ' + err.message; cancelBtn.style.display = 'none'; });
+      });
+
       // Forget throughput samples so a (re)start or finish begins a fresh EMA.
       function resetRate() { delete btn._emaRate; delete btn._lastDone; delete btn._lastT; }
-      function done() { btn.disabled = false; delete btn.dataset.busy; resetRate(); }
+      function done() { btn.disabled = false; delete btn.dataset.busy; resetRate(); showProgress(false); }
 
       // Update the exponential-moving-average throughput from successive polls and
       // return the current smoothed rate (items/sec), or 0 until a Δdone>0 sample exists.
@@ -145,8 +168,8 @@
         fetch(btn.dataset.status)
           .then(function (r) { return r.json(); })
           .then(function (d) {
-            if (d.running) { statusEl.textContent = fmt(d, countKey, tickRate(d.done || 0), countLabel); setTimeout(poll, 1500); return; }
-            statusEl.textContent = d.error ? ('error: ' + d.error) : ('done · ' + fmt(d, countKey, null, countLabel));
+            if (d.running) { statusEl.textContent = fmt(d, countKey, tickRate(d.done || 0), countLabel); showProgress(true, d); setTimeout(poll, 1500); return; }
+            statusEl.textContent = d.error ? ('error: ' + d.error) : ((d.cancelled ? 'cancelled · ' : 'done · ') + fmt(d, countKey, null, countLabel));
             done();
           })
           .catch(function (err) { statusEl.textContent = 'poll failed: ' + err.message; done(); });

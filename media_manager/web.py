@@ -1939,6 +1939,13 @@ def create_app(data_root: str) -> FastAPI:
             return db.get_checksums_for_city(int(v))
         if t == 'file':
             return {row[2] for row in db.search_by_path_substring(v, limit=200)}
+        if t == 'nsfw':
+            # value = minimum NSFW score 0..1 (e.g. f=nsfw:0.5); see the /nsfw page.
+            try:
+                lo = float(v)
+            except ValueError:
+                return set()
+            return {cs for cs, sc in manual.get_nsfw_scores().items() if sc >= lo}
         return set()
 
     def _intersect_chips(chips, category_map=None, tag_map=None, set_map=None, identity_map=None):
@@ -6980,8 +6987,13 @@ def create_app(data_root: str) -> FastAPI:
 
     @app.get('/api/nsfw-scan/status')
     def api_nsfw_scan_status():
-        return {**{k: nsfw_scan_job[k] for k in ('running', 'done', 'total', 'error', 'failed', 'flagged')},
-                'pending': _nsfw_pending_count()}
+        j = nsfw_scan_job
+        out = {k: j[k] for k in ('running', 'done', 'total', 'error', 'failed', 'flagged')}
+        out['cancelled'] = bool(j.get('cancel_requested')) and not j['running']
+        # 'pending' re-reads every file row; the button polls every 1.5 s while running, so only
+        # compute it when idle (while running the remaining work is just total - done).
+        out['pending'] = max(0, j['total'] - j['done']) if j['running'] else _nsfw_pending_count()
+        return out
 
     @app.post('/api/nsfw-scan/rescore')
     def api_nsfw_rescore():
@@ -14108,6 +14120,16 @@ def create_app(data_root: str) -> FastAPI:
     @app.post('/api/bulk-queue/clear-finished')
     def api_bulk_queue_clear_finished():
         return {'ok': True, 'removed': bulk_queue.clear_finished()}
+
+    @app.post('/api/bulk-cancel')
+    def api_bulk_cancel(start: str):
+        """Cancel a RUNNING bulk job by its start path (e.g. /api/nsfw-scan/start) — the Cancel
+        button next to each Bulk-page button. It stops after the batch in hand; same cooperative
+        flag the queue's Cancel uses, so it works for exactly the jobs the queue can cancel."""
+        path = _urlsplit(start).path
+        if path not in _bulk_cancel_jobs():
+            raise HTTPException(status_code=409, detail='this job cannot be cancelled')
+        return {'cancelled': _cancel_bulk_job(path)}
 
     @app.delete('/api/bulk-queue/{item_id}')
     def api_bulk_queue_cancel(item_id: str):
