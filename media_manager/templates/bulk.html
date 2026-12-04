@@ -63,6 +63,13 @@
       <span class="bulk-action-status" data-role="status"></span>
     </div>
     <div class="bulk-action-row" style="margin-top:12px;">
+      <button type="button" class="bulk-action-btn" data-start="/api/nsfw-scan/start"
+              data-status="/api/nsfw-scan/status" data-count="flagged"
+              data-count-label="flagged">🔞 Scan for NSFW content</button>
+      <span class="bulk-action-status" data-role="status"></span>
+      <a href="/nsfw" class="sub" style="margin-left:8px;">review →</a>
+    </div>
+    <div class="bulk-action-row" style="margin-top:12px;">
       <button type="button" class="bulk-action-btn" data-start="/api/faces/renormalize/start"
               data-status="/api/faces/renormalize/status" data-count="changed"
               data-count-label="re-embedded">🧭 Repair rotated faces (re-embed)</button>

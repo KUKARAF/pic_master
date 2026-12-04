@@ -403,6 +403,21 @@ class ManualDB(ThreadLocalDB):
             )
         ''')
         cur.execute('CREATE INDEX IF NOT EXISTS idx_age_estimates_checksum ON face_age_estimates (checksum)')
+        # NSFW score per photo (nsfw_detector.py): one row per checksum. `detections` keeps the
+        # RAW NudeNet output as JSON so the 0..1 `score` can be recomputed (rescore_nsfw) after
+        # re-tuning the label weights, without re-scanning the library. `reviewed_ok` = a human
+        # looked at it and cleared it (hidden from the review queue, score untouched).
+        cur.execute('''
+            CREATE TABLE IF NOT EXISTS nsfw_scores (
+                checksum TEXT PRIMARY KEY,
+                score REAL NOT NULL,
+                detections TEXT NOT NULL,
+                model TEXT NOT NULL,
+                reviewed_ok INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            )
+        ''')
+        cur.execute('CREATE INDEX IF NOT EXISTS idx_nsfw_scores_score ON nsfw_scores (score)')
         # A studio is one-per-set (not multi-valued like tags/categories), so this is
         # a plain id'd lookup table (same shape as `categories`) referenced by a
         # single FK column on `sets` — no join table needed.
@@ -1541,7 +1556,7 @@ class ManualDB(ThreadLocalDB):
         cur.execute('BEGIN')
         try:
             for table in ('file_tags', 'file_favorites', 'file_titles', 'trash',
-                          'video_frame_scans', 'face_age_estimates', 'file_sets',
+                          'video_frame_scans', 'face_age_estimates', 'nsfw_scores', 'file_sets',
                           'file_set_exclusions', 'identity_photo_assignments',
                           'file_categories', 'file_category_exclusions', 'file_locations',
                           'file_location_exclusions', 'file_studios', 'location_objects', 'faces'):
@@ -1870,6 +1885,76 @@ class ManualDB(ThreadLocalDB):
         return result
 
     # ------------------------------------------------------------------
+    # NSFW scores (see nsfw_detector.py)
+
+    def save_nsfw_scan(self, checksum, detections, model):
+        """Store raw detections + their 0..1 score for a photo. A rescan replaces the row but
+        keeps an existing reviewed_ok clearance."""
+        import json
+        from . import nsfw_detector
+        score = nsfw_detector.score_detections(detections)
+        cur = self.conn.cursor()
+        cur.execute('''
+            INSERT INTO nsfw_scores (checksum, score, detections, model, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(checksum) DO UPDATE SET score = excluded.score,
+                detections = excluded.detections, model = excluded.model,
+                created_at = excluded.created_at
+        ''', (checksum, score, json.dumps(detections), model, int(time.time())))
+        self.conn.commit()
+        return score
+
+    def rescore_nsfw(self):
+        """Recompute every stored score from its raw detections (after editing the label
+        weights). Returns the number of rows updated."""
+        import json
+        from . import nsfw_detector
+        cur = self.conn.cursor()
+        cur.execute('SELECT checksum, detections FROM nsfw_scores')
+        rows = [(nsfw_detector.score_detections(json.loads(d)), c) for c, d in cur.fetchall()]
+        cur.executemany('UPDATE nsfw_scores SET score = ? WHERE checksum = ?', rows)
+        self.conn.commit()
+        return len(rows)
+
+    def get_nsfw_scores(self, checksums=None):
+        """{checksum: score}. With `checksums`, only those (chunked); without, every scanned photo."""
+        cur = self.conn.cursor()
+        if checksums is None:
+            cur.execute('SELECT checksum, score FROM nsfw_scores')
+            return {r[0]: r[1] for r in cur.fetchall()}
+        out, cs = {}, list(checksums)
+        for i in range(0, len(cs), 500):
+            chunk = cs[i:i + 500]
+            cur.execute(f"SELECT checksum, score FROM nsfw_scores WHERE checksum IN ({','.join('?' * len(chunk))})", chunk)
+            out.update({r[0]: r[1] for r in cur.fetchall()})
+        return out
+
+    def get_nsfw_scanned_checksums(self):
+        cur = self.conn.cursor()
+        cur.execute('SELECT checksum FROM nsfw_scores')
+        return {r[0] for r in cur.fetchall()}
+
+    def get_nsfw_flagged(self, min_score=0.5, max_score=1.0, include_reviewed=False, limit=None):
+        """[(checksum, score, detections_json, reviewed_ok)] with min_score <= score <= max_score,
+        highest score first — the review queue."""
+        cur = self.conn.cursor()
+        sql = 'SELECT checksum, score, detections, reviewed_ok FROM nsfw_scores WHERE score >= ? AND score <= ?'
+        if not include_reviewed:
+            sql += ' AND reviewed_ok = 0'
+        sql += ' ORDER BY score DESC'
+        params = [min_score, max_score]
+        if limit:
+            sql += ' LIMIT ?'
+            params.append(limit)
+        cur.execute(sql, params)
+        return cur.fetchall()
+
+    def set_nsfw_reviewed(self, checksum, ok=True):
+        cur = self.conn.cursor()
+        cur.execute('UPDATE nsfw_scores SET reviewed_ok = ? WHERE checksum = ?', (1 if ok else 0, checksum))
+        self.conn.commit()
+        return cur.rowcount > 0
+
     # Age/gender estimates (experimental — see age_estimator.py)
     # ------------------------------------------------------------------
 

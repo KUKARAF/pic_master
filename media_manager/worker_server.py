@@ -864,6 +864,31 @@ def handle_embed_both_paths(path, data, request_id, link_id, remote_identity, re
             "proto": worker_protocol.EMBED_PROTOCOL_VERSION, "error": str(e)})
 
 
+def handle_nsfw_scan(path, data, request_id, link_id, remote_identity, requested_at):
+    """N images -> raw NudeNet detections (see worker_protocol.PATH_NSFW_SCAN). Per-item failures
+    (undecodable image) are that item's ``error``; they never fail the batch."""
+    try:
+        from . import nsfw_detector  # hook-allow: lazy -- only nudenet/onnxruntime/cv2, no torch
+        req = worker_protocol.unpack(data)
+        det = nsfw_detector.get_detector()
+        results = []
+        for it in req["items"]:
+            r = {"name": it.get("name"), "detections": [], "error": None}
+            try:
+                r["detections"] = det.detect(it["image"])
+            except Exception as e:  # hook-allow: broad -- per-item isolation
+                r["error"] = f"{type(e).__name__}: {e}"
+            results.append(r)
+        return worker_protocol.pack({
+            "results": results, "model": nsfw_detector.MODEL_ID,
+            "proto": worker_protocol.NSFW_PROTOCOL_VERSION, "error": None})
+    except Exception as e:  # hook-allow: broad -- report error to caller/job
+        _log_handler_error(f"{worker_protocol.PATH_NSFW_SCAN}", e)
+        return worker_protocol.pack({
+            "results": [], "model": None, "proto": worker_protocol.NSFW_PROTOCOL_VERSION,
+            "error": str(e)})
+
+
 def handle_embed_both_batch(path, data, request_id, link_id, remote_identity, requested_at):
     """N images -> SigLIP2 + DINOv2 vectors in ONE decode pass. Per-item failures (bad image,
     unsupported extension) are reported in that item's ``error`` and never fail the batch."""
@@ -1605,6 +1630,7 @@ HANDLERS = {
     worker_protocol.PATH_EMBED_BBOX: handle_embed_bbox,
     worker_protocol.PATH_NORMALIZE_FACES: handle_normalize_faces,
     worker_protocol.PATH_EMBED_BOTH_BATCH: handle_embed_both_batch,
+    worker_protocol.PATH_NSFW_SCAN: handle_nsfw_scan,
     worker_protocol.PATH_EMBED_BOTH_PATHS: handle_embed_both_paths,
     worker_protocol.PATH_PROBE_DATA_ROOT: handle_probe_data_root,
     worker_protocol.PATH_EMBED_MASKED_PATHS: handle_embed_masked_paths,
