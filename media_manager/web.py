@@ -3612,6 +3612,7 @@ def create_app(data_root: str) -> FastAPI:
             'tag': tag,
             'start': start,
             'category': category,
+            'f': f,
             'message': message,
             'all_tags': all_tags,
             'all_categories': all_categories,

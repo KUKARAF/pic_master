@@ -262,3 +262,35 @@ def test_cancel_and_status_and_search_chip(client, monkeypatch):
     assert len(shown('/search?f=nsfw:0.2')) == 2      # 0.9 and the 0.24 swimwear one
     assert not shown('/search?f=nsfw:0.99')
     assert c.get('/search?f=nsfw:0.2&sort=nsfw&order=desc').status_code == 200
+
+
+def test_sort_by_nsfw_in_ui_pages(client):
+    import re
+    c, root = client
+    db, _errs, manual = c.app_state.state.dbs
+    scan_folder(db, manual, str(root), '.')
+    rows = db.conn.execute('SELECT id, checksum FROM files_with_path ORDER BY id').fetchall()
+    ids = [r['id'] for r in rows]
+    # scores: file0 = 0.2, file1 = 0.9, file2 = unscanned
+    manual.save_nsfw_scan(rows[0]['checksum'], [['BUTTOCKS_COVERED', 0.7, 0, 0, 1, 1]], 'm')   # 0.21
+    manual.save_nsfw_scan(rows[1]['checksum'], [['ANUS_EXPOSED', 0.9, 0, 0, 1, 1]], 'm')       # 0.9
+    sid = manual.create_set('S', None)
+    for r in rows:
+        manual.assign_file_to_set(r['checksum'], sid)
+
+    def order(url):
+        seen = []
+        for m in re.findall(r'/thumb/(\d+)', c.get(url).text):
+            if int(m) not in seen:
+                seen.append(int(m))
+        return seen
+
+    assert order(f'/sets/{sid}?sort=nsfw&order=desc') == [ids[1], ids[0], ids[2]]   # unscanned always last
+    assert order(f'/sets/{sid}?sort=nsfw&order=asc') == [ids[0], ids[1], ids[2]]
+    html = c.get(f'/sets/{sid}?sort=nsfw').text
+    assert '<option value="nsfw" selected>NSFW score</option>' in html and 'Highest first' in html
+    assert 'value="nsfw"' in c.get('/search?f=nsfw:0.1&sort=nsfw').text   # search results offer it too
+    assert 'value="nsfw"' not in c.get('/videos').text             # videos aren't scanned
+    # changing the sort keeps the active filters (hidden inputs), incl. repeated f= values
+    html = c.get('/search?f=nsfw:0.1&f=set:%d&sort=nsfw' % sid).text
+    assert 'name="f" value="nsfw:0.1"' in html and 'name="f" value="set:%d"' % sid in html
